@@ -25,7 +25,7 @@ export default function PrivacyPage() {
 
       <section className="space-y-2 text-sm leading-relaxed">
         <h2 className="text-base font-bold text-white">
-          1. Photos You Upload
+          1. Photos, Room Tours and Voice
         </h2>
         <p>
           Room photos you upload are transmitted securely to our AI processing
@@ -34,6 +34,13 @@ export default function PrivacyPage() {
           your private photos publicly, or permanently store your uploaded
           images on our servers.
         </p>
+        <p>
+          Room tours are sampled on your device. When you request an analysis,
+          we send five still images and your design goal for processing. The
+          original video stays on your device. Voice dictation sends a recording
+          of up to 20 seconds for transcription and editing. These features use
+          OpenAI or Google Gemini and may try both providers if a request fails.
+        </p>
       </section>
 
       <section className="space-y-2 text-sm leading-relaxed">
@@ -41,9 +48,10 @@ export default function PrivacyPage() {
           2. Cookies &amp; Technical Data
         </h2>
         <p>
-          We use strictly necessary browser storage and a signed{" "}
-          <code>HttpOnly</code> cookie to track your remaining paid credit
-          balance and prevent automated abuse via temporary IP rate limiting. We
+          We use a signed{" "}
+          <code>HttpOnly</code> cookie to identify your pass. We keep your balance and
+          redemption records on the server and temporarily count requests by IP
+          address to prevent automated abuse. We
           do not use invasive third-party advertising trackers.
         </p>
       </section>

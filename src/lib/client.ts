@@ -72,3 +72,10 @@ export async function compressPhoto(url: string) {
   await img.decode().catch(() => { throw new ApiError("Unable to read this photo. Try JPEG or PNG."); });
   return jpeg(img, img.naturalWidth, img.naturalHeight, 1280, 0.84, 2_000_000);
 }
+
+export interface StudioRequest {
+  busy: boolean;
+  beginRequest: () => boolean;
+  endRequest: () => void;
+  handleRequestError: (error: unknown) => string;
+}

@@ -20,6 +20,7 @@ import {
   ShoppingBag,
   Sparkles,
   Wand2,
+  Video,
 } from "lucide-react";
 import {
   ROOM_STYLES,
@@ -28,6 +29,8 @@ import {
   type ShoppingItem,
   getStyleById,
 } from "@/lib/styles";
+import { VideoTourPanel, type HeroFrame } from "./VideoTourPanel";
+import { VoicePromptButton } from "./VoicePromptButton";
 import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { ApiError, compressPhoto, errorMessage, parseApiJson, postJson, type QuotaStatus } from "@/lib/client";
 import { PaywallModal } from "./PaywallModal";
@@ -106,6 +109,7 @@ export function RoomFlipStudio() {
   const [hasPaidPack, setHasPaidPack] = useState<boolean>(false);
   const [paywallOpen, setPaywallOpen] = useState<boolean>(false);
 
+  const [videoMode, setVideoMode] = useState(false);
   const [beforeImage, setBeforeImage] = useState<string>(SAMPLE_BEFORE_URL);
   const [isSamplePhoto, setIsSamplePhoto] = useState<boolean>(true);
   const [selectedRoomType, setSelectedRoomType] = useState<RoomTypeId>("studio");
@@ -187,8 +191,9 @@ export function RoomFlipStudio() {
     }
     if (!beginRequest()) return;
     setErrorMsg(null);
-    const url = URL.createObjectURL(file);
+    let url: string | undefined;
     try {
+      url = URL.createObjectURL(file);
       setBeforeImage(await compressPhoto(url));
       setIsSamplePhoto(false);
       setResult(null);
@@ -196,7 +201,7 @@ export function RoomFlipStudio() {
     } catch (error) {
       setErrorMsg(errorMessage(error));
     } finally {
-      URL.revokeObjectURL(url);
+      if (url) URL.revokeObjectURL(url);
       endRequest();
     }
   };
@@ -212,26 +217,46 @@ export function RoomFlipStudio() {
   const isCustomMode = selectedStyleId === "custom";
   const selectedStyle = getStyleById(isCustomMode ? "japandi" : selectedStyleId);
 
-  const handleTransform = async () => {
-    const trimmedConcept = customConcept.trim();
-    if (isCustomMode && !trimmedConcept) {
+  const request = { busy, beginRequest, endRequest, handleRequestError };
+
+  const handleTransform = async (hero?: HeroFrame) => {
+    const trimmedConcept = (hero?.prompt ?? customConcept).trim();
+    const styleId = hero?.styleId ?? selectedStyleId;
+    const style = getStyleById(styleId);
+    const custom = styleId === "custom";
+    const roomType = hero?.roomType ?? selectedRoomType;
+    const photo = hero?.photo ?? beforeImage;
+    const sample = !hero && isSamplePhoto;
+    if (custom && !trimmedConcept) {
       setErrorMsg("Type your desired room concept in the chat box first!");
       customInputRef.current?.focus();
       return;
     }
 
     if (!beginRequest()) return;
+    if (hero) {
+      setVideoMode(false);
+      setBeforeImage(photo);
+      setIsSamplePhoto(false);
+      setSelectedStyleId(styleId);
+      setCustomConcept(trimmedConcept);
+      setSelectedRoomType(roomType);
+      setResult(null);
+      setRevisions([]);
+      setRefineInput("");
+      requestAnimationFrame(() => document.getElementById("flip-room")?.scrollIntoView({ block: "center" }));
+    }
     setIsTransforming(true);
     setErrorMsg(null);
     setChatErrorMsg(null);
 
     try {
       const data = await postJson<TransformResponse>("/api/transform", {
-        imageBase64: isSamplePhoto ? await compressPhoto(beforeImage) : beforeImage,
+        imageBase64: sample ? await compressPhoto(photo) : photo,
         mimeType: "image/jpeg",
-        styleId: selectedStyleId,
-        roomType: selectedRoomType,
-        isSample: isSamplePhoto,
+        styleId,
+        roomType,
+        isSample: sample,
         customPrompt: trimmedConcept || undefined,
         isRefinement: false,
       });
@@ -240,22 +265,22 @@ export function RoomFlipStudio() {
         await new Promise((r) => setTimeout(r, 900));
       }
 
-      const afterUrl = data.afterImageUrl || beforeImage;
+      const afterUrl = data.afterImageUrl || photo;
       const previewFilter =
-        data.mode === "demo" && !isSamplePhoto ? data.previewFilter : undefined;
-      const styleLabel = isCustomMode ? "Custom Concept" : selectedStyle.shortName;
+        data.mode === "demo" && !sample ? data.previewFilter : undefined;
+      const styleLabel = custom ? "Custom Concept" : style.shortName;
 
-      const initialItems = data.shoppingItems || selectedStyle.shoppingItems;
-      const initialBudget = data.estimatedBudget || selectedStyle.estimatedBudget;
+      const initialItems = data.shoppingItems || style.shoppingItems;
+      const initialBudget = data.estimatedBudget || style.estimatedBudget;
       const initialRevision: ChatRevision = {
         id: `rev-${Date.now()}`,
         version: 1,
         watermarked: !(data.isPaid ?? hasPaidPack),
-        promptLabel: isCustomMode
+        promptLabel: custom
           ? trimmedConcept
           : trimmedConcept
-            ? `${selectedStyle.name} + "${trimmedConcept}"`
-            : `${selectedStyle.name} preset`,
+            ? `${style.name} + "${trimmedConcept}"`
+            : `${style.name} preset`,
         afterImageUrl: afterUrl,
         previewFilter,
         designerNote: data.designerNote,
@@ -273,7 +298,7 @@ export function RoomFlipStudio() {
       setActiveCategory("All");
       setResult({
         mode: data.mode,
-        styleId: isCustomMode ? "custom" : selectedStyle.id,
+        styleId: custom ? "custom" : style.id,
         styleLabel,
         afterImageUrl: afterUrl,
         previewFilter,
@@ -282,7 +307,7 @@ export function RoomFlipStudio() {
         estimatedBudget: initialBudget,
         budgetTip: data.budgetTip,
         analyzedFromImage: Boolean(data.analyzedFromImage),
-        palette: data.palette || selectedStyle.palette,
+        palette: data.palette || style.palette,
         watermarked: initialRevision.watermarked,
       });
 
@@ -434,7 +459,7 @@ export function RoomFlipStudio() {
                 RoomFlip<span className="text-amber-400">AI</span>
               </span>
               <span translate="no" className="ml-1.5 rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
-                MVP
+                Pro v2
               </span>
             </div>
           </div>
@@ -457,7 +482,7 @@ export function RoomFlipStudio() {
         <section className="space-y-4">
           <div className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-zinc-300">
             <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-            1 Photo → Designer Room in 15 Seconds
+            Photo flips · Video tours · Voice design
           </div>
 
           <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white leading-[1.12]">
@@ -468,8 +493,8 @@ export function RoomFlipStudio() {
           </h1>
 
           <p className="text-sm sm:text-base text-zinc-400 leading-relaxed">
-            Upload a smartphone photo of your studio, bedroom, or Airbnb — pick
-            a designer preset or chat your exact dream concept.
+            Share a photo or a short room tour. Pick a style, type your ideas,
+            or tell your designer what to change in Korean or English.
           </p>
 
           {/* Instant Interactive Showcase Slider */}
@@ -507,264 +532,302 @@ export function RoomFlipStudio() {
           id="studio"
           className="rounded-3xl border border-white/10 bg-zinc-900/60 p-4 sm:p-6 space-y-6 shadow-xl"
         >
-          {/* Step 1: Upload Photo */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                Step 1 • Your Room Photo
-              </span>
-              {!isSamplePhoto ? (
-                <button
-                  key="reset-sample"
-                  type="button"
-                  translate="no"
-                  disabled={busy}
-                  onClick={handleUseSample}
-                  className="text-xs text-zinc-400 underline hover:text-white"
-                >
-                  <span>Reset to Sample</span>
-                </button>
-              ) : (
-                <span
-                  key="sample-loaded"
-                  translate="no"
-                  className="text-[11px] text-zinc-400"
-                >
-                  <span>Sample studio loaded</span>
-                </span>
-              )}
-            </div>
-
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              disabled={busy}
-              onChange={handleFileChange}
-              className="hidden"
-            />
-
-            <div className="grid grid-cols-1 sm:grid-cols-[140px_1fr] gap-3 items-center">
-              <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-white/10 bg-zinc-950">
-                <img
-                  src={beforeImage}
-                  alt="Uploaded room preview"
-                  className="h-full w-full object-cover"
-                />
-                <span
-                  translate="no"
-                  className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-200"
-                >
-                  {isSamplePhoto ? "SAMPLE" : "YOUR PHOTO"}
-                </span>
-              </div>
-
-              <div className="flex flex-col gap-2">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-amber-400/50 bg-amber-400/[0.06] px-4 py-3.5 text-sm font-semibold text-amber-200 transition hover:bg-amber-400/15"
-                >
-                  <Camera className="h-4 w-4" />
-                  Take Photo or Upload from Gallery
-                </button>
-                <p className="text-[11px] text-zinc-400 text-center sm:text-left">
-                  Tip: Stand in a corner for a wide shot. Works best in daylight.
-                </p>
-              </div>
-            </div>
+          <div translate="no" role="group" aria-label="Studio mode" className="grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-black/40 p-1">
+            {[false, true].map(video => (
+              <button
+                key={String(video)} type="button" translate="no" aria-pressed={videoMode === video}
+                disabled={busy} onClick={() => setVideoMode(video)}
+                className={`flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-1 text-xs font-bold transition sm:text-sm ${
+                  videoMode === video ? "bg-amber-400 text-zinc-950" : "text-zinc-300 hover:bg-white/5"
+                }`}
+              >
+                {video ? <Video size={16} /> : <Camera size={16} />}
+                <span translate="no">{video ? "Video Tour (Pro v2)" : "Photo Flip"}</span>
+              </button>
+            ))}
           </div>
 
-          {/* Step 2: Room Type */}
-          <div className="space-y-2.5">
-            <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
-              Step 2 • Room Type
-            </span>
-            <div className="flex flex-wrap gap-2">
-              {ROOM_TYPES.map((rt) => (
-                <button
-                  key={rt.id}
-                  type="button"
-                  translate="no"
-                  onClick={() => setSelectedRoomType(rt.id)}
-                  className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-                    selectedRoomType === rt.id
-                      ? "bg-white text-zinc-950"
-                      : "border border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/10"
-                  }`}
-                >
-                  {rt.label}
-                </button>
-              ))}
-            </div>
+          <div hidden={!videoMode}>
+            <VideoTourPanel request={request} initialRoom={selectedRoomType} onBalance={updateCredits} onFlip={handleTransform} />
           </div>
-
-          {/* Step 3: Pick Vibe OR Chat Your Own Concept */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                Step 3 • Choose Style or Describe Your Concept
-              </span>
-              <span translate="no" className="text-[11px] text-zinc-400">
-                {isCustomMode ? "Custom Prompt" : selectedStyle.estimatedBudget}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {ROOM_STYLES.map((style) => {
-                const active = selectedStyleId === style.id;
-                return (
+          <div hidden={videoMode} className="space-y-6">
+            {/* Step 1: Upload Photo */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                  Step 1 • Your Room Photo
+                </span>
+                {!isSamplePhoto ? (
                   <button
-                    key={style.id}
-                    type="button"
-                    onClick={() => setSelectedStyleId(style.id)}
-                    className={`relative flex flex-col justify-between rounded-2xl border p-3 text-left transition ${
-                      active
-                        ? "border-amber-400 bg-amber-400/10 shadow-lg shadow-amber-400/10"
-                        : "border-white/10 bg-zinc-950/60 hover:border-white/25"
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-1">
-                        <span translate="no" className="text-xs font-bold text-white">
-                          {style.shortName}
-                        </span>
-                        {style.badge && (
-                          <span
-                            translate="no"
-                            className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-300"
-                          >
-                            {style.badge}
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-400">
-                        {style.tagline}
-                      </p>
-                    </div>
-
-                    <div className="mt-2.5 flex items-center gap-1">
-                      {style.palette.map((hex) => (
-                        <span
-                          key={hex}
-                          className="h-3 w-3 rounded-full border border-white/20"
-                          style={{ backgroundColor: hex }}
-                        />
-                      ))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Custom Concept Chat Input Box */}
-            <div
-              className={`rounded-2xl border p-3.5 transition ${
-                isCustomMode
-                  ? "border-amber-400 bg-amber-400/[0.08] shadow-lg shadow-amber-400/10"
-                  : "border-white/10 bg-zinc-950/70"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <button
-                  type="button"
-                  translate="no"
-                  onClick={() => {
-                    setSelectedStyleId("custom");
-                    customInputRef.current?.focus();
-                  }}
-                  className="inline-flex items-center gap-1.5 text-xs font-bold text-white"
-                >
-                  <MessageSquareText className="h-4 w-4 text-amber-400" />
-                  <span>Custom Concept Chat (한국어 / English)</span>
-                </button>
-
-                <button
-                  type="button"
-                  translate="no"
-                  onClick={() =>
-                    setSelectedStyleId(isCustomMode ? "japandi" : "custom")
-                  }
-                  className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold transition ${
-                    isCustomMode
-                      ? "bg-amber-400 text-zinc-950"
-                      : "bg-white/10 text-zinc-300 hover:bg-white/20"
-                  }`}
-                >
-                  <span translate="no">{isCustomMode ? "Custom Mode ON" : "Use Custom Only"}</span>
-                </button>
-              </div>
-
-              <textarea
-                maxLength={500}
-                disabled={busy}
-                ref={customInputRef}
-                rows={2}
-                value={customConcept}
-                onFocus={() => {
-                  if (!customConcept.trim()) setSelectedStyleId("custom");
-                }}
-                onChange={(e) => {
-                  setCustomConcept(e.target.value);
-                  if (e.target.value.trim() && selectedStyleId !== "custom") {
-                    setSelectedStyleId("custom");
-                  }
-                }}
-                placeholder='원하는 방 컨셉을 자유롭게 입력해 보세요 (예: "따뜻한 성수동 우드 카페 느낌, 간접조명이랑 큰 화분 추가해줘" 또는 "Cozy Harry Potter library room")'
-                className="w-full resize-none rounded-xl border border-white/10 bg-black/50 px-3 py-2.5 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
-              />
-
-              {/* Quick 1-Tap Concept Chips */}
-              <div className="mt-2 flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                {CUSTOM_CONCEPT_CHIPS.map((chip) => (
-                  <button
-                    key={chip}
+                    key="reset-sample"
                     type="button"
                     translate="no"
-                    onClick={() => {
-                      setSelectedStyleId("custom");
-                      setCustomConcept(chip);
-                    }}
-                    className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-amber-400/50 hover:bg-amber-400/10 hover:text-amber-200"
+                    disabled={busy}
+                    onClick={handleUseSample}
+                    className="text-xs text-zinc-400 underline hover:text-white"
                   >
-                    + {chip}
+                    <span>Reset to Sample</span>
+                  </button>
+                ) : (
+                  <span
+                    key="sample-loaded"
+                    translate="no"
+                    className="text-[11px] text-zinc-400"
+                  >
+                    <span>Sample studio loaded</span>
+                  </span>
+                )}
+              </div>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                disabled={busy}
+                onChange={handleFileChange}
+                className="hidden"
+              />
+
+              <div className="grid grid-cols-1 sm:grid-cols-[140px_1fr] gap-3 items-center">
+                <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-white/10 bg-zinc-950">
+                  <img
+                    src={beforeImage}
+                    alt="Uploaded room preview"
+                    className="h-full w-full object-cover"
+                  />
+                  <span
+                    translate="no"
+                    className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-200"
+                  >
+                    {isSamplePhoto ? "SAMPLE" : "YOUR PHOTO"}
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-amber-400/50 bg-amber-400/[0.06] px-4 py-3.5 text-sm font-semibold text-amber-200 transition hover:bg-amber-400/15"
+                  >
+                    <Camera className="h-4 w-4" />
+                    Take Photo or Upload from Gallery
+                  </button>
+                  <p className="text-[11px] text-zinc-400 text-center sm:text-left">
+                    Tip: Stand in a corner for a wide shot. Works best in daylight.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Step 2: Room Type */}
+            <div className="space-y-2.5">
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                Step 2 • Room Type
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {ROOM_TYPES.map((rt) => (
+                  <button
+                    key={rt.id}
+                    type="button"
+                    translate="no"
+                    disabled={busy}
+                    onClick={() => setSelectedRoomType(rt.id)}
+                    className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                      selectedRoomType === rt.id
+                        ? "bg-white text-zinc-950"
+                        : "border border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/10"
+                    }`}
+                  >
+                    {rt.label}
                   </button>
                 ))}
               </div>
             </div>
-          </div>
 
-          {errorMsg && (
-            <div role="alert" translate="no" className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
-              {errorMsg}
+            {/* Step 3: Pick Vibe OR Chat Your Own Concept */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                  Step 3 • Choose Style or Describe Your Concept
+                </span>
+                <span translate="no" className="text-[11px] text-zinc-400">
+                  {isCustomMode ? "Custom Prompt" : selectedStyle.estimatedBudget}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                {ROOM_STYLES.map((style) => {
+                  const active = selectedStyleId === style.id;
+                  return (
+                    <button
+                      key={style.id}
+                      type="button"
+                      disabled={busy}
+                      translate="no"
+                      onClick={() => setSelectedStyleId(style.id)}
+                      className={`relative flex flex-col justify-between rounded-2xl border p-3 text-left transition ${
+                        active
+                          ? "border-amber-400 bg-amber-400/10 shadow-lg shadow-amber-400/10"
+                          : "border-white/10 bg-zinc-950/60 hover:border-white/25"
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span translate="no" className="text-xs font-bold text-white">
+                            {style.shortName}
+                          </span>
+                          {style.badge && (
+                            <span
+                              translate="no"
+                              className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-300"
+                            >
+                              {style.badge}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-400">
+                          {style.tagline}
+                        </p>
+                      </div>
+
+                      <div className="mt-2.5 flex items-center gap-1">
+                        {style.palette.map((hex) => (
+                          <span
+                            key={hex}
+                            className="h-3 w-3 rounded-full border border-white/20"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Custom Concept Chat Input Box */}
+              <div
+                className={`rounded-2xl border p-3.5 transition ${
+                  isCustomMode
+                    ? "border-amber-400 bg-amber-400/[0.08] shadow-lg shadow-amber-400/10"
+                    : "border-white/10 bg-zinc-950/70"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <button
+                    type="button"
+                    translate="no"
+                    disabled={busy}
+                    onClick={() => {
+                      setSelectedStyleId("custom");
+                      customInputRef.current?.focus();
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-white"
+                  >
+                    <MessageSquareText className="h-4 w-4 text-amber-400" />
+                    <span>Custom Concept Chat (한국어 / English)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    translate="no"
+                    disabled={busy}
+                    onClick={() =>
+                      setSelectedStyleId(isCustomMode ? "japandi" : "custom")
+                    }
+                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold transition ${
+                      isCustomMode
+                        ? "bg-amber-400 text-zinc-950"
+                        : "bg-white/10 text-zinc-300 hover:bg-white/20"
+                    }`}
+                  >
+                    <span translate="no">{isCustomMode ? "Custom Mode ON" : "Use Custom Only"}</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
+                  <textarea
+                    maxLength={500}
+                    disabled={busy}
+                    ref={customInputRef}
+                    rows={2}
+                    value={customConcept}
+                    onFocus={() => {
+                      if (!customConcept.trim()) setSelectedStyleId("custom");
+                    }}
+                    onChange={(e) => {
+                      setCustomConcept(e.target.value);
+                      if (e.target.value.trim() && selectedStyleId !== "custom") {
+                        setSelectedStyleId("custom");
+                      }
+                    }}
+                    placeholder='원하는 방 컨셉을 자유롭게 입력해 보세요 (예: "따뜻한 성수동 우드 카페 느낌, 간접조명이랑 큰 화분 추가해줘" 또는 "Cozy Harry Potter library room")'
+                    className="w-full resize-none rounded-xl border border-white/10 bg-black/50 px-3 py-2.5 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+                  />
+
+                  <VoicePromptButton
+                    context="concept" roomType={selectedRoomType} request={request}
+                    onInstruction={text => {
+                      setCustomConcept(text);
+                      setSelectedStyleId("custom");
+                      setErrorMsg(null);
+                    }}
+                  />
+                </div>
+
+                {/* Quick 1-Tap Concept Chips */}
+                <div className="mt-2 flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  {CUSTOM_CONCEPT_CHIPS.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      translate="no"
+                      disabled={busy}
+                      onClick={() => {
+                        setSelectedStyleId("custom");
+                        setCustomConcept(chip);
+                      }}
+                      className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-amber-400/50 hover:bg-amber-400/10 hover:text-amber-200"
+                    >
+                      <span translate="no">+ {chip}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
-          )}
 
-          {/* Primary CTA Button */}
-          <button
-            type="button"
-            translate="no"
-            disabled={busy}
-            onClick={handleTransform}
-            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-300 via-amber-400 to-orange-400 py-4 text-sm sm:text-base font-extrabold text-zinc-950 shadow-xl shadow-amber-500/20 transition hover:brightness-105 active:scale-[0.99] disabled:opacity-70"
-          >
-            {isTransforming ? (
-              <span translate="no" key="transforming" className="inline-flex items-center gap-2">
-                <Loader2 className="h-5 w-5 animate-spin" />
-                <span>{PROGRESS_STEPS[progressIdx]}</span>
-              </span>
-            ) : (
-              <span translate="no" key="ready" className="inline-flex items-center gap-2">
-                <Wand2 className="h-5 w-5" />
-                <span>{activeCtaLabel}</span>
-              </span>
+            {errorMsg && (
+              <div role="alert" translate="no" className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
+                {errorMsg}
+              </div>
             )}
-          </button>
+
+            {/* Primary CTA Button */}
+            <button
+              type="button"
+              translate="no"
+              disabled={busy}
+              id="flip-room"
+              onClick={() => handleTransform()}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-300 via-amber-400 to-orange-400 py-4 text-sm sm:text-base font-extrabold text-zinc-950 shadow-xl shadow-amber-500/20 transition hover:brightness-105 active:scale-[0.99] disabled:opacity-70"
+            >
+              {isTransforming ? (
+                <span translate="no" key="transforming" className="inline-flex items-center gap-2">
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                  <span>{PROGRESS_STEPS[progressIdx]}</span>
+                </span>
+              ) : (
+                <span translate="no" key="ready" className="inline-flex items-center gap-2">
+                  <Wand2 className="h-5 w-5" />
+                  <span>{activeCtaLabel}</span>
+                </span>
+              )}
+            </button>
+          </div>
         </section>
 
         {/* RESULT SECTION */}
-        {result && (
+        {result && !videoMode && (
           <section
             translate="no"
             ref={resultSectionRef}
@@ -887,7 +950,7 @@ export function RoomFlipStudio() {
                     onClick={() => handleChatRefine(tweak)}
                     className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-amber-400/40 hover:bg-amber-400/10 hover:text-amber-200 disabled:opacity-50"
                   >
-                    + {tweak}
+                    <span translate="no">+ {tweak}</span>
                   </button>
                 ))}
               </div>
@@ -904,7 +967,7 @@ export function RoomFlipStudio() {
                   e.preventDefault();
                   handleChatRefine();
                 }}
-                className="flex items-center gap-2"
+                className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-1.5"
               >
                 <input
                   type="text"
@@ -914,6 +977,10 @@ export function RoomFlipStudio() {
                   onChange={(e) => setRefineInput(e.target.value)}
                   placeholder='예: "침구를 연베이지로 바꾸고 창문 옆에 스탠드 조명 추가해줘"'
                   className="min-w-0 flex-1 rounded-xl border border-white/15 bg-black/60 px-3.5 py-2.5 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none disabled:opacity-60"
+                />
+                <VoicePromptButton
+                  context="refine" roomType={selectedRoomType} request={request}
+                  onInstruction={text => { setRefineInput(text); setChatErrorMsg(null); }}
                 />
                 <button
                   type="submit"
@@ -962,6 +1029,7 @@ export function RoomFlipStudio() {
                 type="button"
                 translate="no"
                 onClick={() => {
+                  if (locked.current) return;
                   const nextIdx =
                     (ROOM_STYLES.findIndex((s) => s.id === selectedStyleId) + 1) %
                     ROOM_STYLES.length;
@@ -1197,6 +1265,7 @@ export function RoomFlipStudio() {
           <button
             type="button"
             translate="no"
+            disabled={busy}
             onClick={() => setPaywallOpen(true)}
             className="inline-flex items-center gap-2 rounded-full border border-amber-400/40 bg-amber-400/15 px-5 py-2.5 text-xs font-bold text-amber-300 transition hover:bg-amber-400/25"
           >
