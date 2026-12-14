@@ -38,6 +38,20 @@ function waitFor(video: HTMLVideoElement, event: "loadedmetadata" | "seeked" | "
   });
 }
 
+function blankFrame(video: HTMLVideoElement) {
+  const sample = document.createElement("canvas");
+  sample.width = sample.height = 16;
+  const ctx = sample.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new ApiError(videoError);
+  ctx.drawImage(video, 0, 0, 16, 16);
+  const pixels = ctx.getImageData(0, 0, 16, 16).data;
+  let luminance = 0;
+  for (let i = 0; i < pixels.length; i += 4) {
+    luminance += 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
+  }
+  return luminance / 256 < 3;
+}
+
 async function extract(file: File) {
   if (!["video/mp4", "video/quicktime", "video/webm"].includes(file.type) || file.size > 50 * 1024 * 1024) {
     throw new ApiError("Choose an MP4, MOV or WebM video up to 50 MB.");
@@ -50,9 +64,27 @@ async function extract(file: File) {
     video.playsInline = true;
     video.src = url;
     await waitFor(video, "loadedmetadata");
+    // Chrome may omit the duration of MediaRecorder WebM until it seeks to the end.
+    if (video.duration === Infinity) {
+      video.currentTime = 1e7;
+      await waitFor(video, "seeked");
+    }
     const duration = video.duration;
     if (!Number.isFinite(duration) || duration < 1 || duration > 30) {
       throw new ApiError("Choose a 1–30 second tour. A slow 5–10 second pan works best.");
+    }
+    // A muted playback kick starts the decoder on iOS Safari. Autoplay may still be blocked.
+    let playTimer: number | undefined;
+    try {
+      await Promise.race([
+        video.play(),
+        new Promise<void>(resolve => { playTimer = window.setTimeout(resolve, 1500); }),
+      ]);
+    } catch {
+      // Seeking can still work without playback.
+    } finally {
+      window.clearTimeout(playTimer);
+      video.pause();
     }
     const frames: Keyframe[] = [];
     const span = Math.min(duration, 10);
@@ -62,6 +94,7 @@ async function extract(file: File) {
       video.currentTime = timestampSec;
       await waitFor(video, "seeked");
       if (video.readyState < 2) await waitFor(video, "loadeddata");
+      if (blankFrame(video)) throw new ApiError("A frame came out black. Try a brighter tour or export it as MP4.");
       const dataUrl = jpeg(video, video.videoWidth, video.videoHeight, 960, 0.78, 235_000);
       frames.push({ timestampSec, imageBase64: dataUrl.split(",")[1], mimeType: "image/jpeg" });
     }

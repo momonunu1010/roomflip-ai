@@ -41,6 +41,7 @@ Read `AGENTS.md` and `CLAUDE.md`.
 
 ### Phase 3: Independent v2 Cross-Verification (Claude Code) & Merge
 - Dispatch **Claude Code** (`--agent claude`) to independently audit Codex's `v2-multimodal` worktree (security, payload limits for video/audio uploads on Vercel ~4.5MB body cap, cost protection, Chrome Translate safety, build verification).
+- Before merging or deploying, confirm production has a strong `SESSION_SECRET` and a shared Redis connection through `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` or the `KV_REST_API_URL` and `KV_REST_API_TOKEN` aliases. Leave `ALLOW_MEMORY_STORE` off. Missing storage returns 503. Only non-paid previews may opt into ephemeral memory.
 - Once approved, merge to `main`, verify `.\node_modules\.bin\tsc.cmd --noEmit` and `npm.cmd run build`.
 
 ### Phase 4 (User's Step 2): v2 Launch & First Traffic (TikTok/Reels + Reddit)

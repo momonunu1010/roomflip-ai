@@ -65,9 +65,11 @@ function integer(value: unknown, min: number, max: number) {
 }
 
 // Validate even structured outputs. Never forward arbitrary provider fields or error payloads.
-function parse(raw: string, input: Input, engineTier: EngineTier): Result {
+// null is a successful detection of silence, not a provider failure.
+function parse(raw: string, input: Input, engineTier: EngineTier): Result | null {
   const data = object(JSON.parse(raw));
   if (input.mode === "voice") {
+    if (typeof data.transcript === "string" && !data.transcript.trim()) return null;
     const { detectedLanguage, suggestedStyleId } = data;
     if (detectedLanguage !== "en" && detectedLanguage !== "ko") throw new Error("Invalid language");
     return {
@@ -110,25 +112,71 @@ function parse(raw: string, input: Input, engineTier: EngineTier): Result {
   };
 }
 
+async function transcribe(input: VoiceRequest, key: string, signal: AbortSignal) {
+  const extension = input.audioMimeType === "audio/mpeg" ? "mp3" : input.audioMimeType.split("/")[1];
+  const audio = new Blob([Buffer.from(input.audioBase64, "base64")], { type: input.audioMimeType });
+  for (const model of ["gpt-4o-mini-transcribe", "whisper-1"]) {
+    signal.throwIfAborted();
+    const form = new FormData();
+    form.append("model", model);
+    form.append("file", audio, `room.${extension}`);
+    try {
+      const response = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+        body: form,
+      });
+      if (response.ok) {
+        const { text }: { text?: unknown } = await response.json();
+        if (typeof text === "string" && text.length <= 1200) return text.trim();
+      }
+      console.error("Transcription failed", model, response.status);
+    } catch {
+      console.error("Transcription unavailable", model);
+    }
+  }
+  throw new Error("Transcription unavailable");
+}
+
 async function openAI(input: Input, key: string, deadline: AbortSignal) {
-  const media = input.mode === "voice"
-    ? [{ type: "input_audio", audio_url: `data:${input.audioMimeType};base64,${input.audioBase64}` }]
-    : input.frames.flatMap((frame, index) => [
-        { type: "input_text", text: `Frame ${index}, ${frame.timestampSec}s` },
-        { type: "input_image", image_url: `data:${frame.mimeType};base64,${frame.imageBase64}` },
-      ]);
-  const response = await fetch("https://api.openai.com/v1/responses", {
+  // All OpenAI attempts, including speech-to-text and refinement, share 28s.
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(28000)]);
+  const respond = (content: object[], fromText = false) => fetch("https://api.openai.com/v1/responses", {
     method: "POST",
-    signal: AbortSignal.any([deadline, AbortSignal.timeout(28000)]),
+    signal,
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       model: process.env.OPENAI_PRO_MODEL?.trim() || "gpt-6.3-astra",
       store: false,
-      instructions: instructions(input),
-      input: [{ role: "user", content: media }],
+      instructions: instructions(input) + (fromText ? " The user input is already transcribed. Copy it verbatim into transcript." : ""),
+      input: [{ role: "user", content }],
       text: { format: { type: "json_schema", name: "room_design", strict: true, schema: schema(input) } },
     }),
   });
+
+  let response: Response;
+  let transcript: string | undefined;
+  if (input.mode === "video-tour") {
+    response = await respond(input.frames.flatMap((frame, index) => [
+      { type: "input_text", text: `Frame ${index}, ${frame.timestampSec}s` },
+      { type: "input_image", image_url: `data:${frame.mimeType};base64,${frame.imageBase64}` },
+    ]));
+  } else {
+    const native = input.audioMimeType === "audio/wav" || input.audioMimeType === "audio/mpeg";
+    const direct = native ? await respond([{
+      type: "input_audio",
+      input_audio: { data: input.audioBase64, format: input.audioMimeType === "audio/wav" ? "wav" : "mp3" },
+    }]) : undefined;
+    if (!direct || (direct.status >= 400 && direct.status < 500)) {
+      if (direct) console.warn("Native speech rejected, trying transcription", direct.status);
+      transcript = await transcribe(input, key, signal);
+      if (!transcript) return null;
+      response = await respond([{ type: "input_text", text: transcript }], true);
+    } else {
+      response = direct;
+    }
+  }
   if (!response.ok) {
     console.error("Primary consultation failed", response.status);
     throw new Error("Unavailable");
@@ -136,7 +184,8 @@ async function openAI(input: Input, key: string, deadline: AbortSignal) {
   const data: { output: { type: string; content?: { type: string; text?: string }[] }[] } = await response.json();
   const content = data.output.find(item => item.type === "message")?.content;
   const raw = content?.find(part => part.type === "output_text")?.text;
-  return parse(raw ?? "", input, "pro-astra");
+  const result = parse(raw ?? "", input, "pro-astra");
+  return result?.mode === "voice" && transcript ? { ...result, transcript } : result;
 }
 
 async function gemini(input: Input, key: string, deadline: AbortSignal) {
@@ -169,7 +218,7 @@ async function gemini(input: Input, key: string, deadline: AbortSignal) {
   return parse(raw ?? "", input, "gemini-multimodal");
 }
 
-export async function consult(input: Input, deadline: AbortSignal): Promise<Result> {
+export async function consult(input: Input, deadline: AbortSignal): Promise<Result | null> {
   const primary = process.env.OPENAI_API_KEY?.trim();
   if (primary) {
     try {

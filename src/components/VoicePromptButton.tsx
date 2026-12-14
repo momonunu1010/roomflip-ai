@@ -17,6 +17,54 @@ const MAX_AUDIO = 1.5 * 1024 * 1024;
 const formats = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
 const stopTracks = (stream?: MediaStream) => stream?.getTracks().forEach(track => track.stop());
 
+const sampleRate = 16_000;
+
+async function prepareAudio(original: Blob) {
+  let context: AudioContext | undefined;
+  let mono: AudioBuffer;
+  try {
+    context = new AudioContext();
+    const decoded = await context.decodeAudioData(await original.arrayBuffer());
+    // Web Audio mixes all channels and resamples. Cap late recorder events at 20s.
+    const frames = Math.min(20 * sampleRate, Math.ceil(decoded.duration * sampleRate));
+    const offline = new OfflineAudioContext(1, frames, sampleRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    mono = await offline.startRendering();
+  } catch {
+    // Some browsers can record a container they cannot decode.
+    return original;
+  } finally {
+    void context?.close().catch(() => undefined);
+  }
+
+  const samples = mono.getChannelData(0);
+  const bytes = samples.length * 2;
+  const wav = new DataView(new ArrayBuffer(44 + bytes));
+  const tag = (offset: number, value: string) => {
+    for (let i = 0; i < value.length; i++) wav.setUint8(offset + i, value.charCodeAt(i));
+  };
+  tag(0, "RIFF");
+  wav.setUint32(4, 36 + bytes, true);
+  tag(8, "WAVEfmt ");
+  wav.setUint32(16, 16, true);
+  wav.setUint16(20, 1, true); // PCM
+  wav.setUint16(22, 1, true); // mono
+  wav.setUint32(24, sampleRate, true);
+  wav.setUint32(28, sampleRate * 2, true);
+  wav.setUint16(32, 2, true);
+  wav.setUint16(34, 16, true);
+  tag(36, "data");
+  wav.setUint32(40, bytes, true);
+  for (let i = 0; i < samples.length; i++) {
+    const sample = Math.max(-1, Math.min(1, samples[i]));
+    wav.setInt16(44 + i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+  }
+  return new Blob([wav.buffer], { type: "audio/wav" });
+}
+
 function encode(blob: Blob) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -110,9 +158,12 @@ export function VoicePromptButton({ context, roomType, request, onInstruction }:
         stopTracks(stream);
         if (!size) return finish("No audio captured. Please try again.");
         setStage("sending");
-        const audioMimeType = (active.mimeType || mimeType).split(";")[0].toLowerCase();
+        const recordedType = (active.mimeType || mimeType).split(";")[0].toLowerCase();
         try {
-          const audioBase64 = await encode(new Blob(chunks, { type: audioMimeType }));
+          const audio = await prepareAudio(new Blob(chunks, { type: recordedType }));
+          if (disposed) return;
+          const audioMimeType = audio.type;
+          const audioBase64 = await encode(audio);
           if (disposed) return;
           const payload: VoiceRequest = {
             mode: "voice", audioMimeType, audioBase64, roomType, context,

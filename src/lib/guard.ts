@@ -110,32 +110,44 @@ export async function checkAndConsumeQuota(
   const pass = passFor(req);
   const ip = getClientIp(req);
   const day = today();
-  const globalKey = `flips:${day}`;
-  const cap = positiveInt(process.env.MAX_DAILY_GLOBAL_FLIPS, 250);
-  if (await incrementCounter(globalKey, 2 * DAY, cap) < 0) {
-    return { allowed: false, statusCode: 503, reason: "Daily AI capacity reached. Please try again tomorrow." };
+  const voice = feature === "voice";
+  const capacity = { allowed: false, statusCode: 503, reason: "Daily AI capacity reached. Please try again tomorrow." } as const;
+
+  // A paid reservation never depends on free or voice traffic. Restore the
+  // credit even if the paid circuit breaker itself is unreachable.
+  if (pass && !voice) {
+    const remainingCredits = await consumePassCredit(pass.jti);
+    if (remainingCredits >= 0) {
+      const globalKey = `flips-paid:${day}`;
+      const cap = positiveInt(process.env.MAX_DAILY_GLOBAL_PAID_FLIPS, 500);
+      let reserved = false;
+      try {
+        reserved = await incrementCounter(globalKey, 2 * DAY, cap) > 0;
+        if (!reserved) return capacity;
+        return { allowed: true, isPaid: true, remainingCredits, globalKey, jti: pass.jti };
+      } finally {
+        if (!reserved) await refundPassCredit(pass.jti);
+      }
+    }
   }
+
+  const globalKey = voice ? `voice-global:${day}` : `flips-free:${day}`;
+  const cap = voice
+    ? positiveInt(process.env.MAX_DAILY_GLOBAL_VOICE, 300)
+    : positiveInt(process.env.MAX_DAILY_GLOBAL_FREE_FLIPS, positiveInt(process.env.MAX_DAILY_GLOBAL_FLIPS, 150));
+  if (await incrementCounter(globalKey, 2 * DAY, cap) < 0) return capacity;
 
   // Keep the exact reservation keys so refunds across UTC midnight hit the original day.
   let reserved = false;
   try {
-    if (pass && feature !== "voice") {
-      const remainingCredits = await consumePassCredit(pass.jti);
-      if (remainingCredits >= 0) {
-        reserved = true;
-        return { allowed: true, isPaid: true, remainingCredits, globalKey, jti: pass.jti };
-      }
-    }
     if (unlimited()) {
       reserved = true;
       return { allowed: true, isPaid: false, remainingCredits: 99, globalKey };
     }
-
-    // Tours and photos share a balance. Dictation has its own daily allowance.
-    const voice = feature === "voice";
-    const paidVoice = voice && !!pass && await getPassCredits(pass.jti) > 0;
-    const limit = voice ? 10 : freeLimit();
-    const counterKey = voice ? `voice:${day}:${paidVoice ? pass!.jti : ip}` : `free:${day}:${ip}`;
+    const voicePass = voice && pass && await getPassCredits(pass.jti) > 0 ? pass.jti : undefined;
+    const voiceLimit = voicePass ? 10 : positiveInt(process.env.FREE_DAILY_VOICE_LIMIT, 5);
+    const limit = voice ? voiceLimit : freeLimit();
+    const counterKey = voice ? `voice:${day}:${voicePass ?? ip}` : `free:${day}:${ip}`;
     const used = await incrementCounter(counterKey, 2 * DAY, limit);
     if (used < 0) {
       return voice
@@ -143,7 +155,7 @@ export async function checkAndConsumeQuota(
         : { allowed: false, statusCode: 402, reason: "You've used today's free flips. Use a pass or try again tomorrow." };
     }
     reserved = true;
-    return { allowed: true, isPaid: paidVoice, remainingCredits: limit - used, globalKey, counterKey };
+    return { allowed: true, isPaid: !!voicePass, remainingCredits: limit - used, globalKey, counterKey };
   } finally {
     if (!reserved) await decrementCounter(globalKey);
   }

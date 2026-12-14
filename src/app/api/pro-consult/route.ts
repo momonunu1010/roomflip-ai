@@ -75,6 +75,9 @@ export async function POST(req: NextRequest) {
     quota = await checkAndConsumeQuota(req, input.mode);
     if (!quota.allowed) return errorResponse(quota.reason, quota.statusCode);
     const result = await consult(input, deadline);
+    if (result === null) {
+      return errorResponse("We couldn't hear a clear design request. Please try speaking a little closer to your microphone.", 422);
+    }
     const response = NextResponse.json(result.mode === "video-tour"
       ? { ...result, remainingCredits: quota.remainingCredits }
       : result);

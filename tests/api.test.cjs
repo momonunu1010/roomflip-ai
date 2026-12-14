@@ -41,7 +41,8 @@ beforeEach(() => {
   for (const key of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL",
     "KV_REST_API_TOKEN", "POLAR_ORGANIZATION_ID", "LEMONSQUEEZY_STORE_ID",
     "LEMONSQUEEZY_PRODUCT_IDS", "VIP_PASS_CODES", "OPENAI_API_KEY", "FREE_DAILY_LIMIT",
-    "MAX_DAILY_GLOBAL_FLIPS", "DEV_UNLIMITED"]) delete process.env[key];
+    "MAX_DAILY_GLOBAL_FLIPS", "MAX_DAILY_GLOBAL_FREE_FLIPS", "MAX_DAILY_GLOBAL_PAID_FLIPS",
+    "MAX_DAILY_GLOBAL_VOICE", "FREE_DAILY_VOICE_LIMIT", "ALLOW_MEMORY_STORE", "OPENAI_PRO_MODEL", "DEV_UNLIMITED"]) delete process.env[key];
   process.env.NODE_ENV = "test";
   process.env.SESSION_SECRET = randomBytes(32).toString("hex");
   process.env.GEMINI_API_KEY = randomBytes(8).toString("hex");
@@ -94,8 +95,11 @@ test("redemption throttles malformed keys and only activates allowed stores and 
   process.env.LEMONSQUEEZY_PRODUCT_IDS = "8";
   assert.equal((await redeem.POST(req(key))).status, 400);
   process.env.LEMONSQUEEZY_PRODUCT_IDS = "7,8";
-  assert.equal((await redeem.POST(req(key))).status, 200);
-  assert.equal((await redeem.POST(req(key))).status, 409);
+  const issued = await redeem.POST(req(key));
+  assert.equal(issued.status, 200);
+  const retry = await redeem.POST(req(key));
+  assert.equal(retry.status, 200);
+  assert.equal(retry.cookies.get(guard.PASS_COOKIE_NAME).value, issued.cookies.get(guard.PASS_COOKIE_NAME).value);
   assert.equal((await redeem.POST(req({}))).status, 429);
   assert.equal(calls, 3);
 });
@@ -231,32 +235,128 @@ test("malformed primary output falls back once, both failures refund shared quot
   assert.equal(result.engineTier, "gemini-multimodal");
   assert.equal(result.remainingCredits, 1);
   assert.deepEqual(calls, ["primary", "secondary", "primary", "secondary"]);
-  assert.equal((await pro.POST(req(voice))).status, 503);
+  assert.equal((await pro.POST(req(tour))).status, 503);
 });
 
-test("voice supports primary audio, fallback and a separate refundable daily allowance", async () => {
+const wav = { ...voice, audioMimeType: "audio/wav", audioBase64: Buffer.from("RIFF0000WAVE").toString("base64") };
+const mp3 = { ...voice, audioMimeType: "audio/mpeg", audioBase64: Buffer.from("ID3abc").toString("base64") };
+
+test("native WAV and MP3 requests carry exact audio fields and a strict response schema", async () => {
   process.env.OPENAI_API_KEY = randomBytes(8).toString("hex");
-  let fallback = false;
+  delete process.env.GEMINI_API_KEY;
+  const calls = [];
   global.fetch = async (url, options) => {
-    const payload = JSON.parse(options.body);
-    if (url.includes("openai")) {
-      assert.equal(payload.input[0].content[0].type, "input_audio");
-      return fallback ? new Response(null, { status: 415 }) : openAIResult(speech);
+    calls.push({ url, payload: JSON.parse(options.body) });
+    return openAIResult(speech);
+  };
+  for (const [input, format] of [[wav, "wav"], [mp3, "mp3"]]) {
+    assert.equal((await (await pro.POST(req(input))).json()).engineTier, "pro-astra");
+    const { url, payload } = calls.at(-1);
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    assert.equal(payload.text.format.strict, true);
+    assert.deepEqual(payload.input[0].content, [{
+      type: "input_audio", input_audio: { data: input.audioBase64, format },
+    }]);
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("native audio rejection uses multipart transcription, Whisper retry and structured text refinement", async () => {
+  process.env.OPENAI_API_KEY = randomBytes(8).toString("hex");
+  const calls = [];
+  global.fetch = async (url, options) => {
+    calls.push({ url, body: options.body, signal: options.signal });
+    if (calls.length === 1) return new Response(null, { status: 415 });
+    if (calls.length === 2) return new Response(null, { status: 500 });
+    if (calls.length === 3) return Response.json({ text: speech.transcript });
+    return openAIResult({ ...speech, suggestedStyleId: "hotel" });
+  };
+  const result = await (await pro.POST(req(wav))).json();
+  assert.equal(result.engineTier, "pro-astra");
+  assert.equal(result.suggestedStyleId, "hotel");
+  assert.equal(calls.length, 4);
+  for (const [i, model] of [[1, "gpt-4o-mini-transcribe"], [2, "whisper-1"]]) {
+    const { url, body } = calls[i];
+    assert.equal(url, "https://api.openai.com/v1/audio/transcriptions");
+    assert.ok(body instanceof FormData);
+    assert.equal(body.get("model"), model);
+    assert.equal(body.get("file").type, "audio/wav");
+    assert.equal(Buffer.from(await body.get("file").arrayBuffer()).toString("base64"), wav.audioBase64);
+  }
+  assert.equal(calls[3].url, "https://api.openai.com/v1/responses");
+  const structure = JSON.parse(calls[3].body);
+  assert.equal(structure.model, "gpt-6.3-astra");
+  assert.deepEqual(structure.input[0].content, [{ type: "input_text", text: speech.transcript }]);
+  assert.equal(calls[0].signal, calls[3].signal);
+});
+
+test("WebM, MP4 and Ogg take the transcription path directly", async () => {
+  process.env.OPENAI_API_KEY = randomBytes(8).toString("hex");
+  const calls = [];
+  global.fetch = async (url, options) => {
+    if (url.endsWith("/transcriptions")) {
+      calls.push(options.body.get("file").type);
+      return Response.json({ text: speech.transcript });
     }
-    assert.equal(payload.contents[0].parts[1].inlineData.mimeType, "audio/webm");
+    calls.push(JSON.parse(options.body).input[0].content[0].type);
+    return openAIResult(speech);
+  };
+  for (const input of [
+    voice,
+    { ...voice, audioMimeType: "audio/mp4", audioBase64: Buffer.from("0000ftyp").toString("base64") },
+    { ...voice, audioMimeType: "audio/ogg", audioBase64: Buffer.from("OggS").toString("base64") },
+  ]) {
+    assert.equal((await pro.POST(req(input))).status, 200);
+    assert.deepEqual(calls.splice(0), [input.audioMimeType, "input_text"]);
+  }
+});
+
+test("empty transcripts return 422 without another provider call and refund both counters", async () => {
+  process.env.FREE_DAILY_VOICE_LIMIT = "1";
+  process.env.MAX_DAILY_GLOBAL_VOICE = "1";
+  process.env.OPENAI_API_KEY = randomBytes(8).toString("hex");
+  const calls = [];
+  global.fetch = async url => {
+    calls.push(url);
+    if (url.endsWith("/transcriptions")) return Response.json({ text: "" });
+    const empty = { transcript: "  ", refinedInstruction: "" };
+    return url.includes("openai") ? openAIResult(empty) : geminiResult(empty);
+  };
+  for (const input of [wav, voice, wav]) {
+    if (calls.length === 2) delete process.env.OPENAI_API_KEY;
+    const result = await pro.POST(req(input));
+    assert.equal(result.status, 422);
+    assert.match((await result.json()).error, /couldn't hear a clear design request/);
+  }
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].includes("googleapis"));
+  global.fetch = async () => geminiResult(speech);
+  assert.equal((await pro.POST(req(wav))).status, 200);
+  assert.equal((await pro.POST(req(wav))).status, 503);
+});
+
+test("Gemini fallback receives WAV, failed requests refund and free voice defaults to five per IP", async () => {
+  process.env.OPENAI_API_KEY = randomBytes(8).toString("hex");
+  const received = [];
+  global.fetch = async (url, options) => {
+    if (url.includes("openai")) return new Response(null, { status: 503 });
+    received.push(JSON.parse(options.body).contents[0].parts[1].inlineData);
     return geminiResult(speech);
   };
-  assert.equal((await (await pro.POST(req(voice))).json()).engineTier, "pro-astra");
-  fallback = true;
-  assert.equal((await (await pro.POST(req(voice))).json()).refinedInstruction, speech.refinedInstruction);
+  const result = await (await pro.POST(req(wav))).json();
+  assert.equal(result.engineTier, "gemini-multimodal");
+  assert.deepEqual(received, [{ mimeType: wav.audioMimeType, data: wav.audioBase64 }]);
   delete process.env.OPENAI_API_KEY;
   const working = global.fetch;
   global.fetch = async () => geminiResult({});
-  assert.equal((await pro.POST(req(voice))).status, 502);
+  assert.equal((await pro.POST(req(wav))).status, 502);
   global.fetch = working;
-  for (let i = 0; i < 8; i++) assert.equal((await pro.POST(req(voice))).status, 200);
-  assert.equal((await pro.POST(req(voice))).status, 429);
+  for (let i = 0; i < 4; i++) assert.equal((await pro.POST(req(wav))).status, 200);
+  assert.equal((await pro.POST(req(wav))).status, 429);
   assert.equal((await guard.getQuotaStatus(req({}))).freeRemaining, 2);
+  process.env.FREE_DAILY_VOICE_LIMIT = "6";
+  assert.equal((await pro.POST(req(wav))).status, 200);
+  assert.equal((await pro.POST(req(wav))).status, 429);
 });
 
 test("a failed paid tour restores pass credits and daily capacity", async () => {
@@ -264,7 +364,7 @@ test("a failed paid tour restores pass credits and daily capacity", async () => 
   const pass = guard.signPass({ jti, plan: "starter", issuedAt: Date.now() });
   const cookie = guard.PASS_COOKIE_NAME + "=" + pass;
   await store.setPassCredits(jti, 1, 100);
-  process.env.MAX_DAILY_GLOBAL_FLIPS = "1";
+  process.env.MAX_DAILY_GLOBAL_PAID_FLIPS = "1";
   global.fetch = async () => { throw new DOMException("timeout", "TimeoutError"); };
   assert.equal((await pro.POST(req(tour, undefined, cookie))).status, 502);
   assert.equal(await store.getPassCredits(jti), 1);
@@ -285,10 +385,10 @@ test("KV alias uses authenticated REST commands and never falls back on a config
     commands.push(args);
     return Response.json({ result: args[0] === "SET" ? "OK" : 1 });
   };
-  assert.equal(await store.claimRedeemedKey("hash", 100), true);
-  assert.deepEqual(commands[0], ["SET", "redeemed:hash", 1, "NX", "EX", 100]);
+  assert.equal(await store.claimRedeemedKey("hash", 100, "pending:id"), true);
+  assert.deepEqual(commands[0], ["SET", "redeemed:hash", "pending:id", "NX", "EX", 100]);
   await store.setPassCredits("pass", 2, 200);
-  assert.deepEqual(commands[1], ["SET", "credits:pass", 2, "EX", 200]);
+  assert.deepEqual(commands[1], ["SET", "credits:pass", 2, "NX", "EX", 200]);
   assert.equal(await store.consumePassCredit("pass"), 1);
   assert.equal(commands[2][0], "EVAL");
   assert.equal(commands[2][3], "credits:pass");
@@ -299,6 +399,7 @@ test("KV alias uses authenticated REST commands and never falls back on a config
 
 test("production ignores dev bypass and honors trusted IP precedence", async () => {
   process.env.NODE_ENV = "production";
+  process.env.ALLOW_MEMORY_STORE = "true";
   process.env.DEV_UNLIMITED = "true";
   process.env.FREE_DAILY_LIMIT = "0";
   const request = req({});
@@ -311,7 +412,7 @@ test("production ignores dev bypass and honors trusted IP precedence", async () 
   assert.equal((await redeem.POST(req({ licenseKey: "short" }))).status, 400);
   assert.equal((await redeem.POST(req({ licenseKey: "x".repeat(129) }))).status, 400);
   process.env.VIP_PASS_CODES = "too-short:60:2";
-  assert.equal((await redeem.POST(req({ licenseKey: "too-short" }))).status, 400);
+  assert.equal((await redeem.POST(req({ licenseKey: "too-short" }))).status, 503);
 });
 
 test("image generation keeps the key out of URLs and falls back to a preset when vision fails", async () => {
@@ -330,4 +431,88 @@ test("image generation keeps the key out of URLs and falls back to a preset when
   assert.ok(result.shoppingItems.length > 0);
   assert.equal(result.model, undefined);
   assert.equal(calls, 2);
+});
+
+test("production requires Redis for metering and permits only non-paid preview use without it", async () => {
+  process.env.NODE_ENV = "production";
+  const key = { licenseKey: "example-key" };
+  assert.equal((await redeem.GET(req({}))).status, 503);
+  assert.equal((await redeem.POST(req(key))).status, 503);
+  assert.equal((await transform.POST(req(jpeg))).status, 503);
+  assert.equal((await pro.POST(req(tour))).status, 503);
+  assert.equal(global.roomFlipStore, undefined);
+  process.env.ALLOW_MEMORY_STORE = "true";
+  assert.equal((await redeem.GET(req({}))).status, 200);
+  assert.equal((await redeem.POST(req(key))).status, 503);
+  process.env.UPSTASH_REDIS_REST_URL = "https://store.invalid";
+  assert.equal((await redeem.GET(req({}))).status, 503);
+});
+
+test("independent global caps isolate paid, free and voice reservations and refunds", async () => {
+  process.env.MAX_DAILY_GLOBAL_FREE_FLIPS = "1";
+  process.env.MAX_DAILY_GLOBAL_PAID_FLIPS = "1";
+  process.env.MAX_DAILY_GLOBAL_VOICE = "1";
+  const jti = randomBytes(16).toString("hex");
+  const cookie = guard.PASS_COOKIE_NAME + "=" + guard.signPass({ jti, plan: "creator", issuedAt: Date.now() });
+  const paid = req({}, undefined, cookie);
+  const free = req({});
+  await store.setPassCredits(jti, 3, 100);
+  const dictation = await guard.checkAndConsumeQuota(free, "voice");
+  assert.match(dictation.globalKey, /^voice-global:/);
+  assert.equal((await guard.checkAndConsumeQuota(free, "voice")).statusCode, 503);
+  const photo = await guard.checkAndConsumeQuota(free);
+  assert.match(photo.globalKey, /^flips-free:/);
+  assert.equal((await guard.checkAndConsumeQuota(free, "video-tour")).statusCode, 503);
+  const tourQuota = await guard.checkAndConsumeQuota(paid, "video-tour");
+  assert.match(tourQuota.globalKey, /^flips-paid:/);
+  assert.equal((await guard.checkAndConsumeQuota(paid)).statusCode, 503);
+  assert.equal(await store.getPassCredits(jti), 2);
+  await guard.refundQuota(paid, tourQuota);
+  assert.equal(await store.getPassCredits(jti), 3);
+  assert.equal(await store.getCounter(tourQuota.globalKey), 0);
+  assert.equal(await store.getCounter(photo.globalKey), 1);
+  assert.equal(await store.getCounter(dictation.globalKey), 1);
+  await guard.refundQuota(free, dictation);
+  assert.equal(await store.getCounter(dictation.globalKey), 0);
+  assert.equal(await store.getCounter(dictation.counterKey), 0);
+  assert.equal(await store.getCounter(photo.globalKey), 1);
+});
+
+test("retry after lost credit write reuses the verified license without replenishing a consumed pass", async t => {
+  process.env.POLAR_ORGANIZATION_ID = "test";
+  const key = { licenseKey: randomBytes(16).toString("hex") };
+  let validations = 0;
+  global.fetch = async () => {
+    validations++;
+    return Response.json({ status: "granted", limit_usage: 20, usage: 1 });
+  };
+  const write = store.setPassCredits;
+  const grant = t.mock.method(store, "setPassCredits", async () => { throw new Error("Disconnected"); });
+  assert.equal((await redeem.POST(req(key))).status, 503);
+  const originalId = grant.mock.calls[0].arguments[0];
+  grant.mock.restore();
+  const retry = await redeem.POST(req(key));
+  assert.equal(retry.status, 200);
+  const token = retry.cookies.get(guard.PASS_COOKIE_NAME).value;
+  assert.equal(guard.verifyPass(token).jti, originalId);
+  assert.equal((await redeem.POST(req(key))).cookies.get(guard.PASS_COOKIE_NAME).value, token);
+  assert.equal(await store.consumePassCredit(originalId), 19);
+  assert.equal((await redeem.POST(req(key))).status, 409);
+  assert.equal(await write(originalId, 20, 100), false);
+  assert.equal(await store.getPassCredits(originalId), 19);
+  assert.equal(validations, 1);
+});
+
+test("an ambiguous Polar timeout triggers a read-only usage check on retry", async () => {
+  process.env.POLAR_ORGANIZATION_ID = "test";
+  const key = { licenseKey: randomBytes(16).toString("hex") };
+  const increments = [];
+  global.fetch = async (_, options) => {
+    increments.push(JSON.parse(options.body).increment_usage);
+    if (increments.length === 1) throw new DOMException("timeout", "TimeoutError");
+    return Response.json({ status: "granted", limit_usage: 20, usage: 1 });
+  };
+  assert.equal((await redeem.POST(req(key))).status, 503);
+  assert.equal((await redeem.POST(req(key))).status, 200);
+  assert.deepEqual(increments, [1, undefined]);
 });

@@ -5,8 +5,8 @@ import {
   signPass, verifyPass, type PassPayload,
 } from "@/lib/guard";
 import {
-  claimRedeemedKey, getPassCredits, incrementCounter, incrementVipUsage,
-  releaseRedeemedKey, setPassCredits,
+  claimRedeemedKey, getPassCredits, getRedemption, incrementCounter, incrementVipUsage,
+  memoryPreview, setPassCredits, updateRedemption,
 } from "@/lib/store";
 import { errorResponse, InputError, readJson } from "@/lib/validation";
 
@@ -33,14 +33,14 @@ function findVip(normalized: string) {
   }
 }
 
-async function validateLicense(key: string, deadline: AbortSignal) {
+async function validateLicense(key: string, deadline: AbortSignal, recovering = false): Promise<number> {
   const organization = process.env.POLAR_ORGANIZATION_ID?.trim();
   if (organization) {
     const response = await fetch("https://api.polar.sh/v1/customer-portal/license-keys/validate", {
       method: "POST",
       signal: AbortSignal.any([deadline, AbortSignal.timeout(8000)]),
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, organization_id: organization, increment_usage: 1 }),
+      body: JSON.stringify({ key, organization_id: organization, increment_usage: recovering ? undefined : 1 }),
     });
     if (response.status >= 500 || response.status === 429) throw new Error("Provider busy");
     if (response.ok) {
@@ -51,6 +51,8 @@ async function validateLicense(key: string, deadline: AbortSignal) {
         // Polar returns usage after the increment. Only the first validation may issue a pass.
         if (!Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(usage) ||
             usage < 0 || usage > limit || usage > 1) return 0;
+        // An interrupted validation may already have incremented usage. Probe first.
+        if (recovering && usage === 0) return validateLicense(key, deadline);
         return limit;
       }
     }
@@ -78,6 +80,70 @@ async function validateLicense(key: string, deadline: AbortSignal) {
   return /60|host|creator/i.test(`${meta.product_name} ${meta.variant_name}`) ? 60 : 20;
 }
 
+const conflict = () => new InputError("This license key has already been redeemed or is being verified.", 409);
+
+async function paidPass(hash: string, key: string, deadline: AbortSignal) {
+  let jti = randomBytes(20).toString("hex");
+  let pending = `pending:${jti}:${Date.now()}`;
+  let recovering = false;
+  let verified: string | undefined;
+  if (!await claimRedeemedKey(hash, REDEMPTION_TTL, pending)) {
+    const record = await getRedemption(hash);
+    if (!record) throw conflict();
+    const [stage, id, stamp] = record.split(":");
+    if (!/^[a-f0-9]{40}$/.test(id)) throw conflict(); // Includes legacy, non-recoverable claims.
+    jti = id;
+    if (stage === "pending") {
+      // Active requests own the claim until the route's 15s execution window ends.
+      if (Date.now() - Number(stamp) < maxDuration * 1000) throw conflict();
+      pending = `pending:${jti}:${Date.now()}`;
+      if (!await updateRedemption(hash, record, pending)) throw conflict();
+      recovering = true;
+    } else if (stage === "verified" || stage === "issued") {
+      verified = record;
+    } else {
+      throw conflict();
+    }
+  }
+
+  if (!verified) {
+    let credits: number;
+    try {
+      credits = await validateLicense(key, deadline, recovering);
+    } catch (error) {
+      // Keep the ID but release the lease for a read-only Polar usage check on retry.
+      console.error("License validation interrupted", hash);
+      await updateRedemption(hash, pending, `pending:${jti}:0`);
+      throw error;
+    }
+    if (!credits) {
+      await updateRedemption(hash, pending, null);
+      throw new InputError("Invalid or expired key. Check your receipt and try again.");
+    }
+    const plan = credits >= 60 ? "creator" : "starter";
+    // Persist the provider decision before granting credits. A retry can finish
+    // this grant without incrementing Polar usage or activating another license.
+    verified = `verified:${jti}:${plan}:${credits}:${Date.now()}`;
+    if (!await updateRedemption(hash, pending, verified)) throw conflict();
+  }
+
+  const [stage, , plan, amount, timestamp] = verified.split(":");
+  const credits = Number(amount);
+  const issuedAt = Number(timestamp);
+  const ttl = PASS_TTL - Math.ceil((Date.now() - issuedAt) / 1000);
+  if ((plan !== "starter" && plan !== "creator") || !Number.isSafeInteger(credits) || credits < 1 ||
+      !Number.isSafeInteger(issuedAt) || ttl <= 0 || ttl > PASS_TTL) throw conflict();
+
+  const created = stage === "verified" && await setPassCredits(jti, credits, ttl);
+  if (!created && await getPassCredits(jti) !== credits) throw conflict();
+  if (stage === "verified") {
+    const issued = verified.replace(/^verified:/, "issued:");
+    if (!await updateRedemption(hash, verified, issued) && await getRedemption(hash) !== issued) throw conflict();
+  }
+  if (!created || recovering) console.info("Recovered license pass", hash);
+  return { jti, issuedAt, plan, credits, ttl } as const;
+}
+
 export async function POST(req: NextRequest) {
   const deadline = AbortSignal.timeout(9500); // Reserve time to persist or release the claim.
   try {
@@ -93,42 +159,37 @@ export async function POST(req: NextRequest) {
     const hash = createHash("sha256").update(normalized).digest("hex");
     const vip = findVip(normalized);
     const current = verifyPass(req.cookies.get(PASS_COOKIE_NAME)?.value);
-    // A fresh cookie would strand the remaining balance of the previous pass.
+    // Never replace a different pass while it still holds credits.
     if (current && ((vip && current.plan === "vip") || await getPassCredits(current.jti) > 0)) {
-      return errorResponse("A pass is already linked. You cannot combine active passes or reuse a VIP pass.", 409);
+      if (vip || !(await getRedemption(hash))?.startsWith(`issued:${current.jti}:`)) {
+        return errorResponse("A pass is already linked. You cannot combine active passes or reuse a VIP pass.", 409);
+      }
     }
 
-    let credits: number;
-    let plan: PassPayload["plan"];
+    let grant: PassPayload & { credits: number; ttl: number };
     if (vip) {
       if (!await incrementVipUsage(hash, vip.maxUses, REDEMPTION_TTL)) {
         return errorResponse("This code has already been redeemed.", 409);
       }
-      credits = vip.credits;
-      plan = "vip";
+      const jti = randomBytes(20).toString("hex");
+      if (!await setPassCredits(jti, vip.credits, PASS_TTL)) throw conflict();
+      grant = { jti, plan: "vip", issuedAt: Date.now(), credits: vip.credits, ttl: PASS_TTL };
     } else {
-      // Acquire before calling either state-changing provider to avoid duplicate activations.
-      if (!await claimRedeemedKey(hash, REDEMPTION_TTL)) {
-        return errorResponse("This license key has already been redeemed.", 409);
-      }
-      let valid = false;
+      if (memoryPreview()) return errorResponse("Paid licenses are unavailable in preview mode.", 503);
       try {
-        credits = await validateLicense(key, deadline);
-        if (!credits) return errorResponse("Invalid or expired key. Check your receipt and try again.", 400);
-        valid = true;
-      } finally {
-        if (!valid) await releaseRedeemedKey(hash);
+        grant = await paidPass(hash, key, deadline);
+      } catch (error) {
+        if (!(error instanceof InputError)) console.error("License issuance interrupted", hash);
+        throw error;
       }
-      plan = credits >= 60 ? "creator" : "starter";
     }
 
-    const jti = randomBytes(20).toString("hex");
-    const token = signPass({ jti, plan, issuedAt: Date.now() });
-    await setPassCredits(jti, credits, PASS_TTL);
+    const { jti, issuedAt, plan, credits, ttl } = grant;
+    const token = signPass({ jti, plan, issuedAt });
     const response = NextResponse.json({ success: true, addedCredits: credits, totalCredits: credits, plan });
     response.cookies.set(PASS_COOKIE_NAME, token, {
       httpOnly: true, secure: process.env.NODE_ENV === "production",
-      sameSite: "lax", path: "/", maxAge: PASS_TTL,
+      sameSite: "lax", path: "/", maxAge: ttl,
     });
     return response;
   } catch (error) {
