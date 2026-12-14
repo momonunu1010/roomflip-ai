@@ -19,6 +19,11 @@ import {
   Sparkles,
 } from "lucide-react";
 import { BeforeAfterSlider } from "./BeforeAfterSlider";
+import {
+  AMAZON_DISCLOSURE, affiliateRel, amazonSearchUrl, coupangSearchUrl,
+  googleShopUrl, hasAmazonAffiliate, ikeaSearchUrl, shouldShowCoupang,
+} from "@/lib/affiliate";
+import { trackEvent } from "@/lib/analytics";
 import type { VideoAfterAngle } from "@/lib/pro";
 import type { ShoppingItem } from "@/lib/styles";
 
@@ -727,21 +732,43 @@ export function VideoAfterPlayer({ tour, isRenderingMore = false, progressText }
                       )}
                       <div className="flex flex-wrap gap-1.5 pt-1">
                         <a
-                          href={`https://www.amazon.com/s?k=${encodeURIComponent(item.searchQuery)}`}
+                          href={amazonSearchUrl(item.searchQuery)}
                           target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/20"
+                          rel={affiliateRel(hasAmazonAffiliate())}
+                          onClick={() => trackEvent("affiliate_clicked", { store: "amazon", surface: "video" })}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-400/20"
                         >
                           Amazon <ExternalLink size={10} />
                         </a>
                         <a
-                          href={`https://www.ikea.com/us/en/search/?q=${encodeURIComponent(item.searchQuery)}`}
+                          href={ikeaSearchUrl(item.searchQuery)}
                           target="_blank"
-                          rel="noopener noreferrer"
+                          rel={affiliateRel(false)}
+                          onClick={() => trackEvent("affiliate_clicked", { store: "ikea", surface: "video" })}
                           className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/20"
                         >
                           IKEA <ExternalLink size={10} />
                         </a>
+                        <a
+                          href={googleShopUrl(item.searchQuery)}
+                          target="_blank"
+                          rel={affiliateRel(false)}
+                          onClick={() => trackEvent("affiliate_clicked", { store: "google", surface: "video" })}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/20"
+                        >
+                          Google Shop <ExternalLink size={10} />
+                        </a>
+                        {shouldShowCoupang(item.name) && (
+                          <a
+                            href={coupangSearchUrl(item.name)}
+                            target="_blank"
+                            rel={affiliateRel(false)}
+                            onClick={() => trackEvent("affiliate_clicked", { store: "coupang", surface: "video" })}
+                            className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/20"
+                          >
+                            Coupang <ExternalLink size={10} />
+                          </a>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -749,6 +776,9 @@ export function VideoAfterPlayer({ tour, isRenderingMore = false, progressText }
               );
             })}
           </div>
+          {hasAmazonAffiliate() && (
+            <p className="text-[10px] text-zinc-500">{AMAZON_DISCLOSURE}</p>
+          )}
         </div>
       )}
     </div>

@@ -40,7 +40,7 @@ beforeEach(() => {
   delete global.roomFlipStore;
   for (const key of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL",
     "KV_REST_API_TOKEN", "POLAR_ORGANIZATION_ID", "LEMONSQUEEZY_STORE_ID",
-    "LEMONSQUEEZY_PRODUCT_IDS", "VIP_PASS_CODES", "OPENAI_API_KEY", "FREE_DAILY_LIMIT",
+    "LEMONSQUEEZY_PRODUCT_IDS", "VIP_PASS_CODES", "OPENAI_API_KEY", "FREE_DAILY_LIMIT", "FREE_WINDOW_DAYS",
     "MAX_DAILY_GLOBAL_FLIPS", "MAX_DAILY_GLOBAL_FREE_FLIPS", "MAX_DAILY_GLOBAL_PAID_FLIPS",
     "MAX_DAILY_GLOBAL_VOICE", "FREE_DAILY_VOICE_LIMIT", "ALLOW_MEMORY_STORE", "OPENAI_PRO_MODEL", "DEV_UNLIMITED"]) delete process.env[key];
   process.env.NODE_ENV = "test";
@@ -335,7 +335,7 @@ test("empty transcripts return 422 without another provider call and refund both
   assert.equal((await pro.POST(req(wav))).status, 503);
 });
 
-test("Gemini fallback receives WAV, failed requests refund and free voice defaults to five per IP", async () => {
+test("Gemini fallback receives WAV, failed requests refund and free voice defaults to three per IP", async () => {
   process.env.OPENAI_API_KEY = randomBytes(8).toString("hex");
   const received = [];
   global.fetch = async (url, options) => {
@@ -351,12 +351,36 @@ test("Gemini fallback receives WAV, failed requests refund and free voice defaul
   global.fetch = async () => geminiResult({});
   assert.equal((await pro.POST(req(wav))).status, 502);
   global.fetch = working;
-  for (let i = 0; i < 4; i++) assert.equal((await pro.POST(req(wav))).status, 200);
+  for (let i = 0; i < 2; i++) assert.equal((await pro.POST(req(wav))).status, 200);
   assert.equal((await pro.POST(req(wav))).status, 429);
   assert.equal((await guard.getQuotaStatus(req({}))).freeRemaining, 2);
-  process.env.FREE_DAILY_VOICE_LIMIT = "6";
+  process.env.FREE_DAILY_VOICE_LIMIT = "4";
   assert.equal((await pro.POST(req(wav))).status, 200);
   assert.equal((await pro.POST(req(wav))).status, 429);
+});
+
+test("free quota defaults to a 7-day rolling window and supports daily override", async () => {
+  const r = req({}, "198.51.100.10");
+  const initial = await guard.getQuotaStatus(r);
+  assert.equal(initial.freeWindowDays, 7);
+  assert.equal(initial.freeRemaining, 2);
+  const q1 = await guard.checkAndConsumeQuota(r);
+  assert.equal(q1.allowed, true);
+  assert.equal(q1.counterKey, "free:w7:198.51.100.10");
+  assert.equal((await guard.checkAndConsumeQuota(r)).allowed, true);
+  const blocked = await guard.checkAndConsumeQuota(r);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.statusCode, 402);
+  assert.match(blocked.reason, /2 free weekly flips/);
+
+  // Explicit daily override keeps the daily bucket isolated
+  process.env.FREE_WINDOW_DAYS = "1";
+  const dailyStatus = await guard.getQuotaStatus(r);
+  assert.equal(dailyStatus.freeWindowDays, 1);
+  assert.equal(dailyStatus.freeRemaining, 2);
+  const qDaily = await guard.checkAndConsumeQuota(r);
+  assert.equal(qDaily.allowed, true);
+  assert.match(qDaily.counterKey, /^free:\d{4}-\d{2}-\d{2}:198\.51\.100\.10$/);
 });
 
 test("a failed paid tour restores pass credits and daily capacity", async () => {

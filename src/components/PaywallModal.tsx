@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import { Check, KeyRound, Loader2, Sparkles, X, Zap } from "lucide-react";
 
 import { errorMessage, postJson, type Redemption } from "@/lib/client";
+import { trackEvent } from "@/lib/analytics";
 
 interface PaywallModalProps {
   open: boolean;
@@ -29,7 +30,12 @@ export function PaywallModal({
 
   if (!open) return null;
 
-  const handleCheckout = (url: string | undefined, fallbackDemoCredits: number) => {
+  const handleCheckout = (
+    pack: "starter" | "creator",
+    url: string | undefined,
+    fallbackDemoCredits: number,
+  ) => {
+    trackEvent("checkout_clicked", { pack });
     if (url) {
       window.open(url, "_blank", "noopener,noreferrer");
       return;
@@ -52,6 +58,7 @@ export function PaywallModal({
 
     try {
       const data = await postJson<Redemption>("/api/redeem", { licenseKey: licenseKey.trim() });
+      trackEvent("pass_redeemed", { plan: data.plan, credits: data.addedCredits });
       setRedeemSuccess(`Unlocked! You now have ${data.totalCredits} HD Flips.`);
       setLicenseKey("");
       onCreditsUnlocked(data.totalCredits, true);
@@ -84,11 +91,11 @@ export function PaywallModal({
         </div>
 
         <h2 className="text-xl font-bold tracking-tight text-white">
-          Unlock HD Room Flips
+          Unlock HD Flips &amp; Video Tours
         </h2>
         <p className="mt-1 text-sm text-zinc-400">
-          Remove watermarks, refine via AI Chat, and get full Vision shopping
-          checklists.
+          Remove watermarks, generate 3-angle After Video Tours, and unlock your
+          full 10–16 item Vision shopping blueprint immediately.
         </p>
 
         <div className="mt-4 space-y-3">
@@ -104,7 +111,7 @@ export function PaywallModal({
               <div>
                 <h3 className="font-bold text-white">Starter Flip Pack</h3>
                 <p className="text-xs text-zinc-400">
-                  20 HD Room Flips ($0.50 / flip)
+                  20 HD Credits ($0.50 / flip)
                 </p>
               </div>
               <div className="text-right">
@@ -115,41 +122,47 @@ export function PaywallModal({
             <ul className="mt-3 space-y-1.5 text-xs text-zinc-200">
               <li className="flex items-center gap-2">
                 <Check className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                No watermark + clean HD download
+                No watermark + clean HD photo &amp; tour video exports
               </li>
               <li className="flex items-center gap-2">
                 <Check className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                Custom Chat Concepts &amp; iterative room edits
+                3-Angle After Video Tours (2 credits) &amp; 15 daily Voice prompts
               </li>
               <li className="flex items-center gap-2">
                 <Check className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                Full AI Vision DIY shopping checklist (10–16 items)
+                Full AI Vision DIY shopping checklist (all 10–16 items unlocked)
               </li>
             </ul>
             <button
               type="button"
               translate="no"
-              onClick={() => handleCheckout(STARTER_CHECKOUT_URL, 20)}
+              onClick={() => handleCheckout("starter", STARTER_CHECKOUT_URL, 20)}
               className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 py-3 text-sm font-bold text-zinc-950 shadow-lg shadow-amber-400/20 transition hover:bg-amber-300 active:scale-[0.99]"
             >
               <Zap className="h-4 w-4 fill-current" />
               <span translate="no">
                 {STARTER_CHECKOUT_URL
-                  ? "Get 20 HD Flips — $9.99"
+                  ? "Get 20 HD Credits — $9.99"
                   : localDemo ? "Unlock 20 Local Demo Credits" : "Checkout unavailable"}
               </span>
             </button>
           </div>
 
           {/* Host / Creator Pack */}
-          <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+          <div className="relative rounded-2xl border border-white/15 bg-white/[0.03] p-4">
+            <span
+              translate="no"
+              className="absolute -top-2.5 right-4 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300"
+            >
+              Best Value · Save 33%
+            </span>
             <div className="flex items-baseline justify-between">
               <div>
                 <h3 className="font-semibold text-white">
                   Airbnb Host / Creator Pack
                 </h3>
                 <p className="text-xs text-zinc-400">
-                  60 HD Flips ($0.33 / flip) + Commercial Rights
+                  60 HD Credits ($0.33 / flip) + Commercial Rights
                 </p>
               </div>
               <div className="text-right">
@@ -157,15 +170,25 @@ export function PaywallModal({
                 <span className="block text-[11px] text-zinc-400">one-time</span>
               </div>
             </div>
+            <ul className="mt-2.5 space-y-1 text-[11px] text-zinc-300">
+              <li className="flex items-center gap-2">
+                <Check className="h-3 w-3 text-emerald-400 shrink-0" />
+                Up to 60 HD room flips or 30 multi-angle After Video Tours
+              </li>
+              <li className="flex items-center gap-2">
+                <Check className="h-3 w-3 text-emerald-400 shrink-0" />
+                Commercial rights for listings, client decks &amp; Reels
+              </li>
+            </ul>
             <button
               type="button"
               translate="no"
-              onClick={() => handleCheckout(CREATOR_CHECKOUT_URL, 60)}
+              onClick={() => handleCheckout("creator", CREATOR_CHECKOUT_URL, 60)}
               className="mt-3 w-full rounded-xl border border-white/15 bg-white/5 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/10"
             >
               <span translate="no">
                 {CREATOR_CHECKOUT_URL
-                  ? "Get 60 HD Flips — $19.99"
+                  ? "Get 60 HD Credits — $19.99"
                   : localDemo ? "Unlock 60 Local Demo Credits" : "Checkout unavailable"}
               </span>
             </button>

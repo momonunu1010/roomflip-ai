@@ -131,19 +131,24 @@ export function getClientIp(req: NextRequest) {
 
 const unlimited = () => process.env.NODE_ENV !== "production" && process.env.DEV_UNLIMITED === "true";
 const freeLimit = () => positiveInt(process.env.FREE_DAILY_LIMIT, 2);
+const freeWindowDays = () => positiveInt(process.env.FREE_WINDOW_DAYS, 7);
 const today = () => new Date().toISOString().slice(0, 10);
 const passFor = (req: NextRequest) => verifyPass(req.cookies.get(PASS_COOKIE_NAME)?.value);
+const freeCounterKey = (ip: string, day: string, windowDays: number) =>
+  windowDays === 1 ? `free:${day}:${ip}` : `free:w${windowDays}:${ip}`;
 
 export async function getQuotaStatus(req: NextRequest) {
   const pass = passFor(req);
   const freeDailyLimit = freeLimit();
+  const windowDays = freeWindowDays();
   const [credits, used] = await Promise.all([
     pass ? getPassCredits(pass.jti) : 0,
-    getCounter(`free:${today()}:${getClientIp(req)}`),
+    getCounter(freeCounterKey(getClientIp(req), today(), windowDays)),
   ]);
   return {
     hasPass: credits > 0, credits, plan: pass?.plan ?? null,
-    freeRemaining: unlimited() ? 99 : Math.max(0, freeDailyLimit - used), freeDailyLimit,
+    freeRemaining: unlimited() ? 99 : Math.max(0, freeDailyLimit - used),
+    freeDailyLimit, freeWindowDays: windowDays,
   };
 }
 
@@ -238,15 +243,22 @@ export async function checkAndConsumeQuota(
       reserved = true;
       return { allowed: true, isPaid: false, remainingCredits: 99, globalKey };
     }
+    const windowDays = freeWindowDays();
     const voicePass = voice && pass && await getPassCredits(pass.jti) > 0 ? pass.jti : undefined;
-    const voiceLimit = voicePass ? 10 : positiveInt(process.env.FREE_DAILY_VOICE_LIMIT, 5);
+    const voiceLimit = voicePass ? 15 : positiveInt(process.env.FREE_DAILY_VOICE_LIMIT, 3);
     const limit = voice ? voiceLimit : freeLimit();
-    const counterKey = voice ? `voice:${day}:${voicePass ?? ip}` : `free:${day}:${ip}`;
-    const used = await incrementCounter(counterKey, 2 * DAY, limit);
+    const counterKey = voice ? `voice:${day}:${voicePass ?? ip}` : freeCounterKey(ip, day, windowDays);
+    const counterTtl = voice || windowDays === 1 ? 2 * DAY : windowDays * DAY;
+    const used = await incrementCounter(counterKey, counterTtl, limit);
     if (used < 0) {
+      const freeReason = windowDays === 1
+        ? "You've used today's free flips. Use a pass or try again tomorrow."
+        : windowDays === 7
+          ? `You've used your ${limit} free weekly flips. Unlock a one-time pass to keep flipping!`
+          : `You've used your ${limit} free flips for this ${windowDays}-day period. Unlock a one-time pass to keep flipping!`;
       return voice
         ? { allowed: false, statusCode: 429, reason: "Daily voice limit reached. Type your instructions or try tomorrow." }
-        : { allowed: false, statusCode: 402, reason: "You've used today's free flips. Use a pass or try again tomorrow." };
+        : { allowed: false, statusCode: 402, reason: freeReason };
     }
     reserved = true;
     return { allowed: true, isPaid: !!voicePass, remainingCredits: limit - used, globalKey, counterKey };

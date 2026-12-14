@@ -4,6 +4,7 @@ export interface QuotaStatus {
   plan: "starter" | "creator" | "vip" | null;
   freeRemaining: number;
   freeDailyLimit: number;
+  freeWindowDays?: number;
 }
 
 export interface Redemption {

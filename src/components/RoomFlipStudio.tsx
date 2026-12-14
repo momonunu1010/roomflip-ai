@@ -33,6 +33,11 @@ import { VideoTourPanel, type HeroFrame } from "./VideoTourPanel";
 import { VoicePromptButton } from "./VoicePromptButton";
 import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { ApiError, compressPhoto, errorMessage, parseApiJson, postJson, type QuotaStatus } from "@/lib/client";
+import {
+  AMAZON_DISCLOSURE, affiliateRel, amazonSearchUrl, coupangSearchUrl,
+  googleShopUrl, hasAmazonAffiliate, ikeaSearchUrl, shouldShowCoupang,
+} from "@/lib/affiliate";
+import { trackEvent, type PaywallTrigger } from "@/lib/analytics";
 import { PaywallModal } from "./PaywallModal";
 
 interface ChatRevision {
@@ -94,6 +99,7 @@ const QUICK_TWEAK_CHIPS = [
 ];
 
 const SAMPLE_BEFORE_URL = "/samples/room-before.png";
+const FREE_SHOPPING_PREVIEW_COUNT = 3;
 
 export function RoomFlipStudio() {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -164,9 +170,14 @@ export function RoomFlipStudio() {
     if (paid !== undefined) setHasPaidPack(paid);
   };
 
+  const openPaywall = (trigger: PaywallTrigger) => {
+    trackEvent("paywall_opened", { trigger });
+    setPaywallOpen(true);
+  };
+
   const handleRequestError = (error: unknown) => {
     if (error instanceof ApiError && error.status === 402) {
-      setPaywallOpen(true);
+      openPaywall("quota_402");
       const version = balanceVersion.current;
       fetch("/api/redeem", { cache: "no-store" })
         .then(parseApiJson<QuotaStatus>)
@@ -342,6 +353,9 @@ export function RoomFlipStudio() {
       });
 
       if (typeof data.remainingCredits === "number") updateCredits(data.remainingCredits, data.isPaid);
+      if (data.mode === "live") {
+        trackEvent("flip_completed", { tier: (data.isPaid ?? hasPaidPack) ? "paid" : "free", kind: "initial" });
+      }
 
       setTimeout(() => {
         resultSectionRef.current?.scrollIntoView({
@@ -424,6 +438,9 @@ export function RoomFlipStudio() {
       );
       setRefineInput("");
       if (typeof data.remainingCredits === "number") updateCredits(data.remainingCredits, data.isPaid);
+      if (data.mode === "live") {
+        trackEvent("flip_completed", { tier: (data.isPaid ?? hasPaidPack) ? "paid" : "free", kind: "refine" });
+      }
     } catch (error) {
       setChatErrorMsg(handleRequestError(error));
     } finally {
@@ -460,7 +477,7 @@ export function RoomFlipStudio() {
   const handleDownload = () => {
     if (!result) return;
     if (result.watermarked) {
-      setPaywallOpen(true);
+      openPaywall("watermark_download");
       return;
     }
     const link = document.createElement("a");
@@ -503,7 +520,7 @@ export function RoomFlipStudio() {
             type="button"
             translate="no"
             disabled={busy}
-            onClick={() => setPaywallOpen(true)}
+            onClick={() => openPaywall("header_button")}
             className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1.5 text-xs font-semibold text-amber-300 transition hover:bg-amber-400/20"
           >
             <Coins className="h-3.5 w-3.5" />
@@ -583,7 +600,7 @@ export function RoomFlipStudio() {
           </div>
 
           <div hidden={!videoMode}>
-            <VideoTourPanel key={videoResetKey} request={request} initialRoom={selectedRoomType} onBalance={updateCredits} onFlip={handleTransform} />
+            <VideoTourPanel key={videoResetKey} request={request} initialRoom={selectedRoomType} hasPaidPack={hasPaidPack} onBalance={updateCredits} onFlip={handleTransform} />
           </div>
           <div hidden={videoMode} className="space-y-6">
             {/* Step 1: Upload Photo */}
@@ -1124,165 +1141,274 @@ export function RoomFlipStudio() {
                 </div>
               )}
 
-              {/* Category Filter Pills */}
-              {result.shoppingItems.length > 4 && (
-                <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                  {["All", "Furniture", "Lighting", "Textiles", "Surfaces", "Decor"].map(
-                    (cat) => {
-                      const count =
-                        cat === "All"
-                          ? result.shoppingItems.length
-                          : result.shoppingItems.filter((i) => i.category === cat)
-                              .length;
-                      if (cat !== "All" && count === 0) return null;
-                      return (
-                        <button
-                          key={cat}
-                          type="button"
-                          translate="no"
-                          onClick={() => setActiveCategory(cat)}
-                          className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-semibold transition ${
-                            activeCategory === cat
-                              ? "bg-amber-400 text-zinc-950"
-                              : "border border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/10"
-                          }`}
-                        >
-                          {`${cat} (${count})`}
-                        </button>
+              {/* Category Filter Pills (full list only) */}
+              {(() => {
+                const lockExtraItems =
+                  !hasPaidPack &&
+                  result.mode === "live" &&
+                  result.shoppingItems.length > FREE_SHOPPING_PREVIEW_COUNT;
+                const visibleEntries = lockExtraItems
+                  ? result.shoppingItems
+                      .slice(0, FREE_SHOPPING_PREVIEW_COUNT)
+                      .map((item, idx) => ({ item, idx }))
+                  : result.shoppingItems
+                      .map((item, idx) => ({ item, idx }))
+                      .filter(
+                        ({ item }) =>
+                          activeCategory === "All" || item.category === activeCategory
                       );
-                    }
-                  )}
-                </div>
-              )}
+                const lockedItems = lockExtraItems
+                  ? result.shoppingItems.slice(FREE_SHOPPING_PREVIEW_COUNT)
+                  : [];
 
-              {/* Detailed Visual Product Cards */}
-              <div className="space-y-2.5">
-                {result.shoppingItems
-                  .map((item, idx) => ({ item, idx }))
-                  .filter(
-                    ({ item }) =>
-                      activeCategory === "All" || item.category === activeCategory
-                  )
-                  .map(({ item, idx }) => {
-                  const key = `${item.name}-${idx}`;
-                  const checked = Boolean(checkedItems[key]);
-                  const impactColor =
-                    item.impact === "Must-Have"
-                      ? "bg-amber-400/20 text-amber-300 border-amber-400/30"
-                      : item.impact === "High Impact"
-                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/25"
-                        : "bg-white/5 text-zinc-300 border-white/10";
-
-                  return (
-                    <div
-                      key={key}
-                      className={`rounded-xl border p-3 transition ${
-                        checked
-                          ? "border-emerald-500/30 bg-emerald-500/[0.04] opacity-75"
-                          : "border-white/10 bg-white/[0.02]"
-                      }`}
-                    >
-                      <div className="flex items-start gap-3">
-                        <button
-                          type="button"
-                          aria-label={`Mark ${item.name} as ready`}
-                          onClick={() =>
-                            setCheckedItems((prev) => ({
-                              ...prev,
-                              [key]: !prev[key],
-                            }))
-                          }
-                          className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition ${
-                            checked
-                              ? "border-emerald-400 bg-emerald-400 text-zinc-950"
-                              : "border-white/25 bg-black/40 hover:border-amber-400"
-                          }`}
-                        >
-                          {checked && <Check className="h-3.5 w-3.5 stroke-[3]" />}
-                        </button>
-
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <p
-                              className={`text-xs sm:text-sm font-bold ${
-                                checked
-                                  ? "line-through text-zinc-400"
-                                  : "text-zinc-100"
-                              }`}
-                            >
-                              {item.name}
-                            </p>
-                            <span
-                              translate="no"
-                              className="text-xs font-bold text-amber-300 shrink-0"
-                            >
-                              {item.priceRange}
-                            </span>
-                          </div>
-
-                          {/* Category + Impact + Placement Tags */}
-                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                            {item.impact && (
-                              <span
+                return (
+                  <>
+                    {!lockExtraItems && result.shoppingItems.length > 4 && (
+                      <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                        {["All", "Furniture", "Lighting", "Textiles", "Surfaces", "Decor"].map(
+                          (cat) => {
+                            const count =
+                              cat === "All"
+                                ? result.shoppingItems.length
+                                : result.shoppingItems.filter((i) => i.category === cat)
+                                    .length;
+                            if (cat !== "All" && count === 0) return null;
+                            return (
+                              <button
+                                key={cat}
+                                type="button"
                                 translate="no"
-                                className={`rounded-md border px-1.5 py-0.5 font-bold ${impactColor}`}
+                                onClick={() => setActiveCategory(cat)}
+                                className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                                  activeCategory === cat
+                                    ? "bg-amber-400 text-zinc-950"
+                                    : "border border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/10"
+                                }`}
                               >
-                                {item.impact}
-                              </span>
-                            )}
-                            <span className="rounded-md bg-white/5 px-1.5 py-0.5 font-medium text-zinc-300">
-                              {item.category}
-                            </span>
-                            {item.placement && (
-                              <span className="inline-flex items-center gap-1 text-zinc-400">
-                                <MapPin className="h-3 w-3 text-amber-400/80" />
-                                {item.placement}
-                              </span>
-                            )}
-                          </div>
+                                {`${cat} (${count})`}
+                              </button>
+                            );
+                          }
+                        )}
+                      </div>
+                    )}
 
-                          {item.whyItWorks && (
-                            <p className="text-[11px] text-zinc-400 leading-relaxed">
-                              {item.whyItWorks}
-                            </p>
-                          )}
+                    {/* Detailed Visual Product Cards */}
+                    <div className="space-y-2.5">
+                      {visibleEntries.map(({ item, idx }) => {
+                        const key = `${item.name}-${idx}`;
+                        const checked = Boolean(checkedItems[key]);
+                        const impactColor =
+                          item.impact === "Must-Have"
+                            ? "bg-amber-400/20 text-amber-300 border-amber-400/30"
+                            : item.impact === "High Impact"
+                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/25"
+                              : "bg-white/5 text-zinc-300 border-white/10";
 
-                          {/* Multi-Store Direct Search Buttons */}
+                        return (
                           <div
-                            translate="no"
-                            className="pt-1 flex flex-wrap items-center gap-1.5"
+                            key={key}
+                            className={`rounded-xl border p-3 transition ${
+                              checked
+                                ? "border-emerald-500/30 bg-emerald-500/[0.04] opacity-75"
+                                : "border-white/10 bg-white/[0.02]"
+                            }`}
                           >
-                            <a
-                              href={`https://www.amazon.com/s?k=${encodeURIComponent(item.searchQuery)}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-400/20"
-                            >
-                              Amazon <ExternalLink className="h-3 w-3" />
-                            </a>
-                            <a
-                              href={`https://www.ikea.com/us/en/search/?q=${encodeURIComponent(item.searchQuery)}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 transition hover:bg-white/15"
-                            >
-                              IKEA <ExternalLink className="h-3 w-3" />
-                            </a>
-                            <a
-                              href={`https://www.google.com/search?tbm=shop&q=${encodeURIComponent(item.searchQuery)}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 transition hover:bg-white/15"
-                            >
-                              Google Shop <ExternalLink className="h-3 w-3" />
-                            </a>
+                            <div className="flex items-start gap-3">
+                              <button
+                                type="button"
+                                aria-label={`Mark ${item.name} as ready`}
+                                onClick={() =>
+                                  setCheckedItems((prev) => ({
+                                    ...prev,
+                                    [key]: !prev[key],
+                                  }))
+                                }
+                                className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition ${
+                                  checked
+                                    ? "border-emerald-400 bg-emerald-400 text-zinc-950"
+                                    : "border-white/25 bg-black/40 hover:border-amber-400"
+                                }`}
+                              >
+                                {checked && <Check className="h-3.5 w-3.5 stroke-[3]" />}
+                              </button>
+
+                              <div className="min-w-0 flex-1 space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <p
+                                    className={`text-xs sm:text-sm font-bold ${
+                                      checked
+                                        ? "line-through text-zinc-400"
+                                        : "text-zinc-100"
+                                    }`}
+                                  >
+                                    {item.name}
+                                  </p>
+                                  <span
+                                    translate="no"
+                                    className="text-xs font-bold text-amber-300 shrink-0"
+                                  >
+                                    {item.priceRange}
+                                  </span>
+                                </div>
+
+                                {/* Category + Impact + Placement Tags */}
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                  {item.impact && (
+                                    <span
+                                      translate="no"
+                                      className={`rounded-md border px-1.5 py-0.5 font-bold ${impactColor}`}
+                                    >
+                                      {item.impact}
+                                    </span>
+                                  )}
+                                  <span className="rounded-md bg-white/5 px-1.5 py-0.5 font-medium text-zinc-300">
+                                    {item.category}
+                                  </span>
+                                  {item.placement && (
+                                    <span className="inline-flex items-center gap-1 text-zinc-400">
+                                      <MapPin className="h-3 w-3 text-amber-400/80" />
+                                      {item.placement}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {item.whyItWorks && (
+                                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                                    {item.whyItWorks}
+                                  </p>
+                                )}
+
+                                {/* Multi-Store Direct Search Buttons */}
+                                <div
+                                  translate="no"
+                                  className="pt-1 flex flex-wrap items-center gap-1.5"
+                                >
+                                  <a
+                                    href={amazonSearchUrl(item.searchQuery)}
+                                    target="_blank"
+                                    rel={affiliateRel(hasAmazonAffiliate())}
+                                    onClick={() =>
+                                      trackEvent("affiliate_clicked", {
+                                        store: "amazon",
+                                        surface: "photo",
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-400/20"
+                                  >
+                                    Amazon <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                  <a
+                                    href={ikeaSearchUrl(item.searchQuery)}
+                                    target="_blank"
+                                    rel={affiliateRel(false)}
+                                    onClick={() =>
+                                      trackEvent("affiliate_clicked", {
+                                        store: "ikea",
+                                        surface: "photo",
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 transition hover:bg-white/15"
+                                  >
+                                    IKEA <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                  <a
+                                    href={googleShopUrl(item.searchQuery)}
+                                    target="_blank"
+                                    rel={affiliateRel(false)}
+                                    onClick={() =>
+                                      trackEvent("affiliate_clicked", {
+                                        store: "google",
+                                        surface: "photo",
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 transition hover:bg-white/15"
+                                  >
+                                    Google Shop <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                  {shouldShowCoupang(item.name) && (
+                                    <a
+                                      href={coupangSearchUrl(item.name)}
+                                      target="_blank"
+                                      rel={affiliateRel(false)}
+                                      onClick={() =>
+                                        trackEvent("affiliate_clicked", {
+                                          store: "coupang",
+                                          surface: "photo",
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 transition hover:bg-white/15"
+                                    >
+                                      Coupang <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
                           </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Locked Shopping Checklist Upsell Overlay for Free Users */}
+                    {lockedItems.length > 0 && (
+                      <div className="relative overflow-hidden rounded-2xl border border-amber-400/30 bg-zinc-950/95 p-4">
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none select-none space-y-2 opacity-35 blur-[5px]"
+                        >
+                          {lockedItems.slice(0, 2).map((item, idx) => (
+                            <div
+                              key={`locked-${idx}`}
+                              className="rounded-xl border border-white/10 bg-white/[0.03] p-3"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-zinc-200">
+                                  {item.category} Upgrade Item #{FREE_SHOPPING_PREVIEW_COUNT + idx + 1}
+                                </span>
+                                <span className="text-xs font-bold text-amber-300">
+                                  {item.priceRange}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-[11px] text-zinc-400">
+                                Exact AI Vision product match, placement guide &amp; direct shopping links.
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-t from-zinc-950 via-zinc-950/90 to-zinc-950/75 p-4 text-center">
+                          <div className="mb-2 inline-flex h-9 w-9 items-center justify-center rounded-full border border-amber-400/35 bg-amber-400/15 text-amber-300">
+                            <Lock className="h-4 w-4" />
+                          </div>
+                          <p className="text-sm font-bold text-white">
+                            <span translate="no">
+                              {`Unlock ${lockedItems.length} More AI-Detected Items`}
+                            </span>
+                          </p>
+                          <p className="mt-1 max-w-xs text-[11px] leading-relaxed text-zinc-300">
+                            Get the full room shopping blueprint + remove watermark for HD download right now.
+                          </p>
+                          <button
+                            type="button"
+                            translate="no"
+                            disabled={busy}
+                            onClick={() => openPaywall("locked_shopping")}
+                            className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-extrabold text-zinc-950 shadow-lg shadow-amber-400/20 transition hover:bg-amber-300"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            <span translate="no">Unlock Full Checklist &amp; HD — $9.99</span>
+                          </button>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    )}
+
+                    {hasAmazonAffiliate() && (
+                      <p className="text-[10px] text-zinc-500">{AMAZON_DISCLOSURE}</p>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </section>
         )}
@@ -1301,7 +1427,7 @@ export function RoomFlipStudio() {
             type="button"
             translate="no"
             disabled={busy}
-            onClick={() => setPaywallOpen(true)}
+            onClick={() => openPaywall("footer_button")}
             className="inline-flex items-center gap-2 rounded-full border border-amber-400/40 bg-amber-400/15 px-5 py-2.5 text-xs font-bold text-amber-300 transition hover:bg-amber-400/25"
           >
             <Sparkles className="h-3.5 w-3.5" />

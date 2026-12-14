@@ -5,6 +5,7 @@ import {
   Check, Film, Focus, Loader2, MessageSquareText, MoveRight, Sparkles, Sun, Upload, Wand2,
 } from "lucide-react";
 import { ApiError, compressPhoto, jpeg, postJson, type StudioRequest } from "@/lib/client";
+import { trackEvent } from "@/lib/analytics";
 import { getStyleById, ROOM_STYLES, ROOM_TYPES, type RoomTypeId } from "@/lib/styles";
 import type {
   Keyframe, Language, TourReport, TourRequest, VideoAfterAngle, VideoAfterAngleResponse,
@@ -23,6 +24,7 @@ export interface HeroFrame {
 interface Props {
   request: StudioRequest;
   initialRoom: RoomTypeId;
+  hasPaidPack: boolean;
   onBalance: (remaining: number, paid?: boolean) => void;
   onFlip: (hero: HeroFrame) => void;
 }
@@ -127,7 +129,7 @@ async function extract(file: File) {
   }
 }
 
-export function VideoTourPanel({ request, initialRoom, onBalance, onFlip }: Props) {
+export function VideoTourPanel({ request, initialRoom, hasPaidPack, onBalance, onFlip }: Props) {
   const input = useRef<HTMLInputElement>(null);
   const reportRef = useRef<HTMLDivElement>(null);
   const afterRef = useRef<HTMLDivElement>(null);
@@ -203,6 +205,7 @@ export function VideoTourPanel({ request, initialRoom, onBalance, onFlip }: Prop
       setReport(data);
       setPreviewIdx(data.bestFrameIndex);
       if (data.remainingCredits !== undefined) onBalance(data.remainingCredits);
+      trackEvent("video_tour_completed", { tier: hasPaidPack ? "paid" : "free" });
       requestAnimationFrame(() => reportRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
     } catch (err) {
       setError(handleRequestError(err));
@@ -335,6 +338,7 @@ export function VideoTourPanel({ request, initialRoom, onBalance, onFlip }: Prop
             ? `${failedCount}개 추가 각도 변환이 일시적으로 지연되어 1크레딧을 자동 환불해 드렸습니다. 완료된 ${completedAngles.length}개 각도는 바로 감상·다운로드하실 수 있습니다.`
             : undefined,
       });
+      trackEvent("video_after_completed", { angles: completedAngles.length });
     } catch (err) {
       setError(handleRequestError(err));
     } finally {
