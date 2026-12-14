@@ -110,6 +110,7 @@ export function RoomFlipStudio() {
   const [paywallOpen, setPaywallOpen] = useState<boolean>(false);
 
   const [videoMode, setVideoMode] = useState(false);
+  const [videoResetKey, setVideoResetKey] = useState(0);
   const [beforeImage, setBeforeImage] = useState<string>(SAMPLE_BEFORE_URL);
   const [isSamplePhoto, setIsSamplePhoto] = useState<boolean>(true);
   const [selectedRoomType, setSelectedRoomType] = useState<RoomTypeId>("studio");
@@ -212,6 +213,27 @@ export function RoomFlipStudio() {
       if (url) URL.revokeObjectURL(url);
       endRequest();
     }
+  };
+
+  const handleGoHome = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    setPaywallOpen(false);
+    if (!locked.current) {
+      setVideoMode(false);
+      setVideoResetKey((k) => k + 1);
+      setBeforeImage(SAMPLE_BEFORE_URL);
+      setIsSamplePhoto(true);
+      setCustomConcept("");
+      setRefineInput("");
+      setErrorMsg(null);
+      setChatErrorMsg(null);
+      setResult(null);
+      setRevisions([]);
+      setActiveRevisionIdx(0);
+      setCheckedItems({});
+      setActiveCategory("All");
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const handleUseSample = () => {
@@ -458,19 +480,24 @@ export function RoomFlipStudio() {
       {/* Top Sticky Header */}
       <header className="sticky top-0 z-30 border-b border-white/10 bg-[#0A0A0C]/85 backdrop-blur-xl">
         <div className="mx-auto flex max-w-2xl items-center justify-between px-4 py-3">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-amber-300 to-orange-500 text-zinc-950 shadow-md shadow-amber-500/20">
+          <Link
+            href="/"
+            onClick={handleGoHome}
+            aria-label="Go to RoomFlip AI home"
+            className="group flex items-center gap-2 rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-amber-300 to-orange-500 text-zinc-950 shadow-md shadow-amber-500/20 transition group-hover:scale-105">
               <Wand2 className="h-4 w-4" />
             </div>
             <div>
-              <span className="text-sm font-extrabold tracking-tight text-white">
+              <span className="text-sm font-extrabold tracking-tight text-white transition group-hover:text-amber-200">
                 RoomFlip<span className="text-amber-400">AI</span>
               </span>
               <span translate="no" className="ml-1.5 rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
                 Pro v2
               </span>
             </div>
-          </div>
+          </Link>
 
           <button
             type="button"
@@ -556,7 +583,7 @@ export function RoomFlipStudio() {
           </div>
 
           <div hidden={!videoMode}>
-            <VideoTourPanel request={request} initialRoom={selectedRoomType} onBalance={updateCredits} onFlip={handleTransform} />
+            <VideoTourPanel key={videoResetKey} request={request} initialRoom={selectedRoomType} onBalance={updateCredits} onFlip={handleTransform} />
           </div>
           <div hidden={videoMode} className="space-y-6">
             {/* Step 1: Upload Photo */}
