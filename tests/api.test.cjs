@@ -249,13 +249,13 @@ test("native WAV and MP3 requests carry exact audio fields and a strict response
     calls.push({ url, payload: JSON.parse(options.body) });
     return openAIResult(speech);
   };
-  for (const [input, format] of [[wav, "wav"], [mp3, "mp3"]]) {
+  for (const input of [wav, mp3]) {
     assert.equal((await (await pro.POST(req(input))).json()).engineTier, "pro-astra");
     const { url, payload } = calls.at(-1);
     assert.equal(url, "https://api.openai.com/v1/responses");
     assert.equal(payload.text.format.strict, true);
     assert.deepEqual(payload.input[0].content, [{
-      type: "input_audio", input_audio: { data: input.audioBase64, format },
+      type: "input_audio", audio_url: `data:${input.audioMimeType};base64,${input.audioBase64}`,
     }]);
   }
   assert.equal(calls.length, 2);

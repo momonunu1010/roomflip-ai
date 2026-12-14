@@ -77,7 +77,7 @@ async function extract(file: File) {
     let playTimer: number | undefined;
     try {
       await Promise.race([
-        video.play(),
+        video.play().catch(() => {}),
         new Promise<void>(resolve => { playTimer = window.setTimeout(resolve, 1500); }),
       ]);
     } catch {

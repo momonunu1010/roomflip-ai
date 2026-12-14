@@ -166,7 +166,7 @@ async function openAI(input: Input, key: string, deadline: AbortSignal) {
     const native = input.audioMimeType === "audio/wav" || input.audioMimeType === "audio/mpeg";
     const direct = native ? await respond([{
       type: "input_audio",
-      input_audio: { data: input.audioBase64, format: input.audioMimeType === "audio/wav" ? "wav" : "mp3" },
+      audio_url: `data:${input.audioMimeType};base64,${input.audioBase64}`,
     }]) : undefined;
     if (!direct || (direct.status >= 400 && direct.status < 500)) {
       if (direct) console.warn("Native speech rejected, trying transcription", direct.status);
