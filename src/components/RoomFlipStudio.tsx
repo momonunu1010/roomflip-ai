@@ -165,8 +165,16 @@ export function RoomFlipStudio() {
 
   const handleRequestError = (error: unknown) => {
     if (error instanceof ApiError && error.status === 402) {
-      updateCredits(0, false);
       setPaywallOpen(true);
+      const version = balanceVersion.current;
+      fetch("/api/redeem", { cache: "no-store" })
+        .then(parseApiJson<QuotaStatus>)
+        .then(data => {
+          if (balanceVersion.current !== version) return;
+          setCredits(data.hasPass ? data.credits : data.freeRemaining);
+          setHasPaidPack(data.hasPass);
+        })
+        .catch(() => {});
     }
     return errorMessage(error);
   };
@@ -542,7 +550,7 @@ export function RoomFlipStudio() {
                 }`}
               >
                 {video ? <Video size={16} /> : <Camera size={16} />}
-                <span translate="no">{video ? "Video Tour (Pro v2)" : "Photo Flip"}</span>
+                <span translate="no">{video ? "Video After Tour" : "Photo Flip"}</span>
               </button>
             ))}
           </div>

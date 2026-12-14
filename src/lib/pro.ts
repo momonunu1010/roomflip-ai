@@ -1,4 +1,4 @@
-import type { RoomTypeId } from "./styles";
+import type { RoomTypeId, ShoppingItem } from "./styles";
 
 export type Language = "ko" | "en";
 export type EngineTier = "pro-astra" | "gemini-multimodal";
@@ -62,4 +62,42 @@ export interface VoiceResult {
   detectedLanguage: Language;
   suggestedStyleId?: string;
   engineTier: EngineTier;
+}
+
+export interface VideoAfterAngle {
+  index: number;
+  timestampSec: number;
+  beforeImageUrl: string;
+  afterImageUrl: string;
+  designerNote: string;
+}
+
+export interface VideoAfterStartResponse {
+  mode: "live";
+  tourToken: string;
+  totalAngles: number;
+  costCredits: number;
+  remainingCredits: number;
+  styleId: string;
+  styleLabel: string;
+  angle: {
+    index: number;
+    timestampSec: number;
+    afterImageUrl: string;
+    designerNote: string;
+  };
+  shoppingItems: ShoppingItem[];
+  estimatedBudget: string;
+  budgetTip: string;
+  analyzedFromImage: boolean;
+  palette: [string, string, string, string];
+}
+
+export interface VideoAfterAngleResponse {
+  angle: {
+    index: number;
+    timestampSec: number;
+    afterImageUrl: string;
+    designerNote: string;
+  };
 }

@@ -2,8 +2,8 @@ import crypto from "node:crypto";
 import { isIP } from "node:net";
 import { NextRequest } from "next/server";
 import {
-  consumePassCredit, decrementCounter, getCounter, getPassCredits,
-  incrementCounter, refundPassCredit,
+  consumePassCredit, consumePassCredits, decrementCounter, decrementCounterBy, getCounter,
+  getPassCredits, incrementCounter, incrementCounterBy, refundPassCredit, refundPassCredits,
 } from "./store";
 
 const DAY = 86_400;
@@ -14,6 +14,17 @@ export interface PassPayload {
   jti: string;
   plan: "starter" | "creator" | "vip";
   issuedAt: number;
+}
+
+export interface TourSessionPayload {
+  tourId: string;
+  jti: string | null;
+  roomType: string;
+  styleId: string;
+  customPrompt: string;
+  totalAngles: number;
+  globalKey: string;
+  exp: number;
 }
 
 export function positiveInt(value: string | undefined, fallback: number) {
@@ -59,6 +70,42 @@ export function verifyPass(token?: string): PassPayload | null {
   }
 }
 
+export function signTourToken(payload: TourSessionPayload): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${data}.${signature(`tour:${data}`)}`;
+}
+
+export function verifyTourToken(token?: string): TourSessionPayload | null {
+  getSigningSecret();
+  if (!token) return null;
+  const [data, sig, extra] = token.split(".");
+  if (!data || !sig || extra !== undefined) return null;
+  const expected = Buffer.from(signature(`tour:${data}`));
+  const actual = Buffer.from(sig);
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(data, "base64url").toString("utf8")) as Partial<TourSessionPayload>;
+    if (
+      typeof parsed.tourId !== "string" || !/^[a-f0-9]{32}$/i.test(parsed.tourId) ||
+      (parsed.jti !== null && (typeof parsed.jti !== "string" || !/^[a-f0-9]{32,128}$/i.test(parsed.jti))) ||
+      typeof parsed.roomType !== "string" || !parsed.roomType ||
+      typeof parsed.styleId !== "string" || !parsed.styleId ||
+      typeof parsed.customPrompt !== "string" || parsed.customPrompt.length > 500 ||
+      typeof parsed.totalAngles !== "number" || !Number.isInteger(parsed.totalAngles) ||
+      parsed.totalAngles < 2 || parsed.totalAngles > 3 ||
+      typeof parsed.globalKey !== "string" || !/^flips-paid:\d{4}-\d{2}-\d{2}$/.test(parsed.globalKey) ||
+      typeof parsed.exp !== "number" || !Number.isInteger(parsed.exp) || parsed.exp <= Date.now()
+    ) return null;
+    return parsed as TourSessionPayload;
+  } catch {
+    return null;
+  }
+}
+
+export function getPassJti(req: NextRequest): string | null {
+  return passFor(req)?.jti ?? null;
+}
+
 export function getClientIp(req: NextRequest) {
   for (const name of ["x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"]) {
     const ip = req.headers.get(name)?.split(",")[0].trim();
@@ -102,7 +149,54 @@ export async function getQuotaStatus(req: NextRequest) {
 
 export type Quota =
   | { allowed: false; reason: string; statusCode: 402 | 429 | 503 }
-  | { allowed: true; isPaid: boolean; remainingCredits: number; globalKey: string; counterKey?: string; jti?: string };
+  | { allowed: true; isPaid: boolean; remainingCredits: number; globalKey: string; counterKey?: string; jti?: string; cost?: number };
+
+export async function checkAndConsumePaidCredits(req: NextRequest, cost = 2): Promise<Quota> {
+  if (!Number.isSafeInteger(cost) || cost < 1 || cost > 10) throw new Error("Invalid credit cost");
+  const day = today();
+  const globalKey = `flips-paid:${day}`;
+  const cap = positiveInt(process.env.MAX_DAILY_GLOBAL_PAID_FLIPS, 500);
+  const capacity = { allowed: false, statusCode: 503, reason: "Daily AI capacity reached. Please try again tomorrow." } as const;
+
+  if (unlimited()) {
+    if (await incrementCounterBy(globalKey, 2 * DAY, cost, cap) < 0) return capacity;
+    return { allowed: true, isPaid: true, remainingCredits: 99, globalKey, cost };
+  }
+
+  const pass = passFor(req);
+  if (!pass) {
+    return {
+      allowed: false,
+      statusCode: 402,
+      reason: `Multi-angle Video After Tour requires ${cost} pass credits. Unlock a pass to transform your room video.`,
+    };
+  }
+
+  const remainingCredits = await consumePassCredits(pass.jti, cost);
+  if (remainingCredits < 0) {
+    return {
+      allowed: false,
+      statusCode: 402,
+      reason: `Multi-angle Video After Tour requires ${cost} pass credits. Top up your pass to continue.`,
+    };
+  }
+
+  let reserved = false;
+  try {
+    reserved = await incrementCounterBy(globalKey, 2 * DAY, cost, cap) > 0;
+    if (!reserved) return capacity;
+    return { allowed: true, isPaid: true, remainingCredits, globalKey, jti: pass.jti, cost };
+  } finally {
+    if (!reserved) await refundPassCredits(pass.jti, cost);
+  }
+}
+
+export async function refundPaidPartialCredit(jti: string | null, globalKey: string) {
+  const refunds: Promise<unknown>[] = [decrementCounter(globalKey)];
+  if (jti) refunds.push(refundPassCredit(jti));
+  const results = await Promise.allSettled(refunds);
+  if (results.some(result => result.status === "rejected")) console.error("Partial credit refund failed");
+}
 
 export async function checkAndConsumeQuota(
   req: NextRequest, feature: "transform" | "video-tour" | "voice" = "transform",
@@ -163,8 +257,9 @@ export async function checkAndConsumeQuota(
 
 export async function refundQuota(_req: NextRequest, quota: Quota) {
   if (!quota.allowed) return;
-  const refunds = [decrementCounter(quota.globalKey)];
-  if (quota.jti) refunds.push(refundPassCredit(quota.jti));
+  const cost = quota.cost ?? 1;
+  const refunds = [decrementCounterBy(quota.globalKey, cost)];
+  if (quota.jti) refunds.push(refundPassCredits(quota.jti, cost));
   if (quota.counterKey) refunds.push(decrementCounter(quota.counterKey));
   const results = await Promise.allSettled(refunds);
   if (results.some(result => result.status === "rejected")) console.error("Quota refund failed");

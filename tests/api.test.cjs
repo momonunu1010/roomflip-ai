@@ -516,3 +516,193 @@ test("an ambiguous Polar timeout triggers a read-only usage check on retry", asy
   assert.equal((await redeem.POST(req(key))).status, 200);
   assert.deepEqual(increments, [1, undefined]);
 });
+
+const videoAfter = require("@/app/api/video-after/route");
+const validPngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]).toString("base64");
+const geminiImageOk = (note = "Redesigned angle.") =>
+  Response.json({
+    candidates: [{
+      content: {
+        parts: [
+          { inlineData: { mimeType: "image/png", data: validPngBase64 } },
+          { text: note },
+        ],
+      },
+    }],
+  });
+
+async function issuePaidCookie(credits = 5) {
+  const jti = randomBytes(16).toString("hex");
+  await store.setPassCredits(jti, credits, 3600);
+  const token = guard.signPass({ jti, plan: "creator", issuedAt: Date.now() });
+  return { jti, cookie: `${guard.PASS_COOKIE_NAME}=${token}` };
+}
+
+test("video-after validates inputs before metering and requires 2 paid credits", async () => {
+  let calls = 0;
+  global.fetch = async () => { calls++; return geminiImageOk(); };
+
+  // Bad inputs rejected with 400 before checking quota
+  assert.equal((await videoAfter.POST(req({ action: "unknown" }))).status, 400);
+  assert.equal((await videoAfter.POST(req({
+    action: "start", frame: { timestampSec: 0, ...jpeg }, roomType: "studio", styleId: "custom", customPrompt: "",
+  }))).status, 400);
+  assert.equal((await videoAfter.POST(req({
+    action: "start", frame: { timestampSec: 0, ...jpeg }, roomType: "studio", styleId: "japandi", totalAngles: 5,
+  }))).status, 400);
+
+  // Free user rejected with 402
+  const startBody = {
+    action: "start", frame: { timestampSec: 0.2, ...jpeg }, roomType: "studio", styleId: "japandi", totalAngles: 3,
+  };
+  assert.equal((await videoAfter.POST(req(startBody))).status, 402);
+
+  // 1-credit pass rejected with 402 and keeps its 1 credit intact
+  const { jti, cookie } = await issuePaidCookie(1);
+  assert.equal((await videoAfter.POST(req(startBody, "192.0.2.1", cookie))).status, 402);
+  assert.equal(await store.getPassCredits(jti), 1);
+  assert.equal(calls, 0);
+});
+
+test("video-after runs 3-angle style-matched tour and blocks angle replay and cross-pass tokens", async () => {
+  const { jti, cookie } = await issuePaidCookie(4);
+  const { cookie: otherCookie } = await issuePaidCookie(4);
+  const imageRequests = [];
+
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.generationConfig?.responseModalities) {
+      imageRequests.push(body);
+      return geminiImageOk(`Angle note #${imageRequests.length}`);
+    }
+    return geminiResult({
+      estimatedBudget: "$400 – $800 DIY",
+      budgetTip: "Start with warm lighting and curtains.",
+      shoppingItems: [{
+        name: "Oak floor lamp", category: "Lighting", impact: "Must-Have",
+        priceRange: "$80 – $120", searchQuery: "oak tripod floor lamp",
+      }],
+    });
+  };
+
+  const startRes = await videoAfter.POST(req({
+    action: "start",
+    frame: { timestampSec: 0.1, ...jpeg },
+    roomType: "studio",
+    styleId: "custom",
+    customPrompt: "따뜻한 우드톤과 간접조명이 있는 아늑한 방",
+    totalAngles: 3,
+  }, "192.0.2.1", cookie));
+  assert.equal(startRes.status, 200);
+  const started = await startRes.json();
+  assert.equal(started.remainingCredits, 2);
+  assert.equal(await store.getPassCredits(jti), 2);
+  assert.equal(started.angle.index, 0);
+  assert.equal(started.analyzedFromImage, true);
+  assert.ok(started.tourToken);
+
+  // Cross-pass caller is blocked with 403
+  const crossRes = await videoAfter.POST(req({
+    action: "angle",
+    tourToken: started.tourToken,
+    angleIndex: 1,
+    frame: { timestampSec: 4.5, ...jpeg },
+    referenceImageBase64: jpeg.imageBase64,
+    referenceMimeType: jpeg.mimeType,
+  }, "192.0.2.2", otherCookie));
+  assert.equal(crossRes.status, 403);
+
+  // Tampered token is rejected with 401
+  const tamperedRes = await videoAfter.POST(req({
+    action: "angle",
+    tourToken: started.tourToken + "x",
+    angleIndex: 1,
+    frame: { timestampSec: 4.5, ...jpeg },
+    referenceImageBase64: jpeg.imageBase64,
+    referenceMimeType: jpeg.mimeType,
+  }, "192.0.2.1", cookie));
+  assert.equal(tamperedRes.status, 401);
+
+  // Parallel follow-up angles 1 and 2 succeed and receive the reference image
+  const [a1, a2] = await Promise.all([1, 2].map(angleIndex =>
+    videoAfter.POST(req({
+      action: "angle",
+      tourToken: started.tourToken,
+      angleIndex,
+      frame: { timestampSec: angleIndex * 4, ...jpeg },
+      referenceImageBase64: jpeg.imageBase64,
+      referenceMimeType: jpeg.mimeType,
+    }, "192.0.2.1", cookie))
+  ));
+  assert.equal(a1.status, 200);
+  assert.equal(a2.status, 200);
+  assert.equal(await store.getPassCredits(jti), 2);
+  assert.equal(imageRequests.length, 3);
+  // Follow-up requests must include BOTH the before frame AND the anchor reference image
+  assert.equal(imageRequests[1].contents[0].parts.filter(p => p.inlineData).length, 2);
+  assert.equal(imageRequests[2].contents[0].parts.filter(p => p.inlineData).length, 2);
+
+  // Replaying angle 1 is blocked with 409 without calling Gemini again
+  const replay = await videoAfter.POST(req({
+    action: "angle",
+    tourToken: started.tourToken,
+    angleIndex: 1,
+    frame: { timestampSec: 4, ...jpeg },
+    referenceImageBase64: jpeg.imageBase64,
+    referenceMimeType: jpeg.mimeType,
+  }, "192.0.2.1", cookie));
+  assert.equal(replay.status, 409);
+  assert.equal(imageRequests.length, 3);
+});
+
+test("video-after refunds all 2 credits on start failure and at most 1 credit on follow-up failures", async () => {
+  const { jti, cookie } = await issuePaidCookie(4);
+  global.fetch = async () => Response.json({ candidates: [] });
+
+  const failedStart = await videoAfter.POST(req({
+    action: "start",
+    frame: { timestampSec: 0.1, ...jpeg },
+    roomType: "bedroom",
+    styleId: "japandi",
+    totalAngles: 3,
+  }, "192.0.2.1", cookie));
+  assert.equal(failedStart.status, 502);
+  assert.equal(await store.getPassCredits(jti), 4);
+
+  // Now let start succeed, then fail BOTH angle 1 and angle 2
+  let imageCalls = 0;
+  global.fetch = async (_, options) => {
+    const body = JSON.parse(options.body);
+    if (body.generationConfig?.responseModalities) {
+      imageCalls++;
+      return imageCalls === 1 ? geminiImageOk() : Response.json({ candidates: [] });
+    }
+    return geminiResult({ shoppingItems: [] });
+  };
+
+  const okStart = await videoAfter.POST(req({
+    action: "start",
+    frame: { timestampSec: 0.1, ...jpeg },
+    roomType: "bedroom",
+    styleId: "japandi",
+    totalAngles: 3,
+  }, "192.0.2.1", cookie));
+  assert.equal(okStart.status, 200);
+  const { tourToken } = await okStart.json();
+  assert.equal(await store.getPassCredits(jti), 2);
+
+  const [fail1, fail2] = await Promise.all([1, 2].map(angleIndex =>
+    videoAfter.POST(req({
+      action: "angle",
+      tourToken,
+      angleIndex,
+      frame: { timestampSec: angleIndex * 3, ...jpeg },
+      referenceImageBase64: jpeg.imageBase64,
+      referenceMimeType: jpeg.mimeType,
+    }, "192.0.2.1", cookie))
+  ));
+  assert.equal(fail1.status, 502);
+  assert.equal(fail2.status, 502);
+  // Exactly 1 credit refunded across both failures (user pays 1 credit for the 1 completed hero angle)
+  assert.equal(await store.getPassCredits(jti), 3);
+});

@@ -67,32 +67,40 @@ export async function getCounter(key: string) {
 }
 
 // Increment and set the expiration in one operation. Later hits never slide the window.
-const increment = `
+const incrementBy = `
   local exists = redis.call('EXISTS', KEYS[1])
-  local count = redis.call('INCR', KEYS[1])
+  local delta = tonumber(ARGV[3])
+  local count = redis.call('INCRBY', KEYS[1], delta)
   if exists == 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
   if count > tonumber(ARGV[2]) then
-    redis.call('DECR', KEYS[1])
+    redis.call('DECRBY', KEYS[1], delta)
     return -1
   end
   return count`;
 
-export async function incrementCounter(key: string, ttlSec: number, cap = Number.MAX_SAFE_INTEGER) {
-  return number(await command(["EVAL", increment, 1, key, ttlSec, cap], entries => {
+export async function incrementCounterBy(key: string, ttlSec: number, delta: number, cap = Number.MAX_SAFE_INTEGER) {
+  if (!Number.isSafeInteger(delta) || delta <= 0) throw new Error("Invalid counter increment");
+  return number(await command(["EVAL", incrementBy, 1, key, ttlSec, cap, delta], entries => {
     const entry = current(entries, key) ?? { value: 0, expiresAt: Date.now() + ttlSec * 1000 };
     if (typeof entry.value !== "number") throw new Error("Invalid counter");
-    if (entry.value >= cap) return -1;
+    if (entry.value + delta > cap) return -1;
     entries.set(key, entry);
-    return ++entry.value;
+    return entry.value += delta;
   }));
 }
 
+export async function incrementCounter(key: string, ttlSec: number, cap = Number.MAX_SAFE_INTEGER) {
+  return incrementCounterBy(key, ttlSec, 1, cap);
+}
+
 // Missing/expired and zero balances stay as they are. Never create a key on refund.
-async function adjust(key: string, delta: 1 | -1) {
+async function adjust(key: string, delta: number) {
+  if (!Number.isSafeInteger(delta) || delta === 0) throw new Error("Invalid counter delta");
   const script = `
     if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
-    local count = redis.call('INCRBY', KEYS[1], ARGV[1])
-    if count < 0 then redis.call('INCR', KEYS[1]) return -1 end
+    local delta = tonumber(ARGV[1])
+    local count = redis.call('INCRBY', KEYS[1], delta)
+    if count < 0 then redis.call('INCRBY', KEYS[1], -delta) return -1 end
     return count`;
   return number(await command(["EVAL", script, 1, key, delta], entries => {
     const entry = current(entries, key);
@@ -101,8 +109,13 @@ async function adjust(key: string, delta: 1 | -1) {
   }));
 }
 
+export async function decrementCounterBy(key: string, delta: number) {
+  if (!Number.isSafeInteger(delta) || delta <= 0) throw new Error("Invalid counter decrement");
+  return Math.max(0, await adjust(key, -delta));
+}
+
 export async function decrementCounter(key: string) {
-  return Math.max(0, await adjust(key, -1));
+  return decrementCounterBy(key, 1);
 }
 
 // Repeating a grant after a lost response must never refill an existing balance.
@@ -120,8 +133,16 @@ export const setPassCredits = (jti: string, credits: number, ttlSec: number) =>
   createOnce(`credits:${jti}`, credits, ttlSec);
 
 export const getPassCredits = (jti: string) => getCounter(`credits:${jti}`);
-export const consumePassCredit = (jti: string) => adjust(`credits:${jti}`, -1);
-export const refundPassCredit = (jti: string) => adjust(`credits:${jti}`, 1);
+export const consumePassCredits = (jti: string, amount: number) => adjust(`credits:${jti}`, -amount);
+export const refundPassCredits = (jti: string, amount: number) => adjust(`credits:${jti}`, amount);
+export const consumePassCredit = (jti: string) => consumePassCredits(jti, 1);
+export const refundPassCredit = (jti: string) => refundPassCredits(jti, 1);
+
+export const claimTourSlot = (tourId: string, angleIndex: number, ttlSec: number) =>
+  createOnce(`tour-slot:${tourId}:${angleIndex}`, "1", ttlSec);
+
+export const claimTourPartialRefund = (tourId: string, ttlSec: number) =>
+  createOnce(`tour-refund:${tourId}`, "1", ttlSec);
 
 export const claimRedeemedKey = (hash: string, ttlSec: number, pending: string) =>
   createOnce(`redeemed:${hash}`, pending, ttlSec);
