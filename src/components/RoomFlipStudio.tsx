@@ -29,9 +29,11 @@ import {
   getStyleById,
 } from "@/lib/styles";
 import { BeforeAfterSlider } from "./BeforeAfterSlider";
+import { ApiError, compressPhoto, errorMessage, parseApiJson, postJson, type QuotaStatus } from "@/lib/client";
 import { PaywallModal } from "./PaywallModal";
 
 interface ChatRevision {
+  watermarked: boolean;
   id: string;
   version: number;
   promptLabel: string;
@@ -61,6 +63,12 @@ interface TransformResult {
   watermarked: boolean;
 }
 
+interface TransformResponse extends Omit<TransformResult, "styleLabel" | "watermarked" | "afterImageUrl"> {
+  afterImageUrl: string | null;
+  isPaid?: boolean;
+  remainingCredits?: number;
+}
+
 const PROGRESS_STEPS = [
   "Mapping walls, window & room geometry...",
   "Styling furniture, textures & warm lighting...",
@@ -84,21 +92,6 @@ const QUICK_TWEAK_CHIPS = [
 
 const SAMPLE_BEFORE_URL = "/samples/room-before.png";
 
-async function urlToDataUrl(url: string): Promise<{ dataUrl: string; mimeType: string }> {
-  const res = await fetch(url);
-  const blob = await res.blob();
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Failed to read sample image"));
-    reader.onload = () =>
-      resolve({
-        dataUrl: String(reader.result),
-        mimeType: blob.type || "image/png",
-      });
-    reader.readAsDataURL(blob);
-  });
-}
-
 export function RoomFlipStudio() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const resultSectionRef = useRef<HTMLDivElement>(null);
@@ -109,12 +102,11 @@ export function RoomFlipStudio() {
   const heroStyle = getStyleById(heroStyleId);
 
   // User workspace state
-  const [credits, setCredits] = useState<number>(5);
+  const [credits, setCredits] = useState<number | null>(null);
   const [hasPaidPack, setHasPaidPack] = useState<boolean>(false);
   const [paywallOpen, setPaywallOpen] = useState<boolean>(false);
 
   const [beforeImage, setBeforeImage] = useState<string>(SAMPLE_BEFORE_URL);
-  const [beforeMimeType, setBeforeMimeType] = useState<string>("image/jpeg");
   const [isSamplePhoto, setIsSamplePhoto] = useState<boolean>(true);
   const [selectedRoomType, setSelectedRoomType] = useState<RoomTypeId>("studio");
   const [selectedStyleId, setSelectedStyleId] = useState<string>("japandi");
@@ -133,51 +125,46 @@ export function RoomFlipStudio() {
   const [checkedItems, setCheckedItems] = useState<Record<string, boolean>>({});
   const [activeCategory, setActiveCategory] = useState<string>("All");
 
-  // Sync credits with server-verified HttpOnly Paid Pass cookie + localStorage fallback
+  const [busy, setBusy] = useState(false);
+  const locked = useRef(false);
+  const balanceVersion = useRef(0);
+  const beginRequest = () => {
+    if (locked.current) return false;
+    locked.current = true;
+    setBusy(true);
+    return true;
+  };
+  const endRequest = () => {
+    locked.current = false;
+    setBusy(false);
+  };
+
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const res = await fetch("/api/redeem");
-        if (res.ok) {
-          const data = (await res.json()) as {
-            hasPaidPass?: boolean;
-            credits?: number | null;
-          };
-          if (mounted && data.hasPaidPass && typeof data.credits === "number") {
-            setCredits(data.credits);
-            setHasPaidPack(true);
-            return;
-          }
-        }
-      } catch {
-        // fallback to localStorage
-      }
-      try {
-        const savedCredits = window.localStorage.getItem("roomflip_credits");
-        const savedPaid = window.localStorage.getItem("roomflip_paid");
-        if (mounted && savedCredits !== null) setCredits(Number(savedCredits));
-        if (mounted && savedPaid === "1") setHasPaidPack(true);
-      } catch {
-        // ignore storage errors
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
+    const controller = new AbortController();
+    const version = balanceVersion.current;
+    fetch("/api/redeem", { cache: "no-store", signal: controller.signal })
+      .then(parseApiJson<QuotaStatus>)
+      .then(data => {
+        if (controller.signal.aborted || balanceVersion.current !== version) return;
+        setCredits(data.hasPass ? data.credits : data.freeRemaining);
+        setHasPaidPack(data.hasPass);
+      })
+      .catch(() => { /* An unavailable balance never blocks the next server check. */ });
+    return () => controller.abort();
   }, []);
 
   const updateCredits = (next: number, paid?: boolean) => {
+    balanceVersion.current++;
     setCredits(next);
     if (paid !== undefined) setHasPaidPack(paid);
-    try {
-      window.localStorage.setItem("roomflip_credits", String(next));
-      if (paid !== undefined) {
-        window.localStorage.setItem("roomflip_paid", paid ? "1" : "0");
-      }
-    } catch {
-      // ignore storage errors
+  };
+
+  const handleRequestError = (error: unknown) => {
+    if (error instanceof ApiError && error.status === 402) {
+      updateCredits(0, false);
+      setPaywallOpen(true);
     }
+    return errorMessage(error);
   };
 
   // Cycle progress labels while generating
@@ -190,61 +177,27 @@ export function RoomFlipStudio() {
     return () => clearInterval(interval);
   }, [isTransforming]);
 
-  const compressImageFile = (
-    file: File
-  ): Promise<{ dataUrl: string; mimeType: string }> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onerror = () => reject(new Error("Failed to read file"));
-      reader.onload = () => {
-        const img = new Image();
-        img.onerror = () => reject(new Error("Invalid image"));
-        img.onload = () => {
-          const maxDim = 1280;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            const ratio = Math.min(maxDim / width, maxDim / height);
-            width = Math.round(width * ratio);
-            height = Math.round(height * ratio);
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            resolve({
-              dataUrl: String(reader.result),
-              mimeType: file.type || "image/jpeg",
-            });
-            return;
-          }
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL("image/jpeg", 0.86);
-          resolve({ dataUrl: compressed, mimeType: "image/jpeg" });
-        };
-        img.src = String(reader.result);
-      };
-      reader.readAsDataURL(file);
-    });
-
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setErrorMsg("Please select a valid image file (JPG, PNG, or WEBP).");
+    e.target.value = "";
+    if (!file || locked.current) return;
+    if (!file.type.startsWith("image/") || file.size > 15 * 1024 * 1024) {
+      setErrorMsg("Choose a photo up to 15 MB.");
       return;
     }
-
+    if (!beginRequest()) return;
     setErrorMsg(null);
+    const url = URL.createObjectURL(file);
     try {
-      const { dataUrl, mimeType } = await compressImageFile(file);
-      setBeforeImage(dataUrl);
-      setBeforeMimeType(mimeType);
+      setBeforeImage(await compressPhoto(url));
       setIsSamplePhoto(false);
       setResult(null);
       setRevisions([]);
-    } catch {
-      setErrorMsg("Could not process that photo. Try a standard JPG or PNG image.");
+    } catch (error) {
+      setErrorMsg(errorMessage(error));
+    } finally {
+      URL.revokeObjectURL(url);
+      endRequest();
     }
   };
 
@@ -260,11 +213,6 @@ export function RoomFlipStudio() {
   const selectedStyle = getStyleById(isCustomMode ? "japandi" : selectedStyleId);
 
   const handleTransform = async () => {
-    if (credits <= 0) {
-      setPaywallOpen(true);
-      return;
-    }
-
     const trimmedConcept = customConcept.trim();
     if (isCustomMode && !trimmedConcept) {
       setErrorMsg("Type your desired room concept in the chat box first!");
@@ -272,47 +220,21 @@ export function RoomFlipStudio() {
       return;
     }
 
+    if (!beginRequest()) return;
     setIsTransforming(true);
     setErrorMsg(null);
     setChatErrorMsg(null);
 
     try {
-      let imagePayload: string | undefined = isSamplePhoto ? undefined : beforeImage;
-      let mimePayload = beforeMimeType;
-
-      // If user typed a custom concept while still on the sample photo,
-      // convert sample PNG to base64 so Gemini actually edits the sample room!
-      if (isSamplePhoto && (isCustomMode || trimmedConcept)) {
-        const converted = await urlToDataUrl(SAMPLE_BEFORE_URL);
-        imagePayload = converted.dataUrl;
-        mimePayload = converted.mimeType;
-      }
-
-      const res = await fetch("/api/transform", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imageBase64: imagePayload,
-          mimeType: mimePayload,
-          styleId: selectedStyleId,
-          roomType: selectedRoomType,
-          isSample: isSamplePhoto,
-          customPrompt: trimmedConcept || undefined,
-          isRefinement: false,
-        }),
+      const data = await postJson<TransformResponse>("/api/transform", {
+        imageBase64: isSamplePhoto ? await compressPhoto(beforeImage) : beforeImage,
+        mimeType: "image/jpeg",
+        styleId: selectedStyleId,
+        roomType: selectedRoomType,
+        isSample: isSamplePhoto,
+        customPrompt: trimmedConcept || undefined,
+        isRefinement: false,
       });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        if (res.status === 402 || data.requiresPayment) {
-          updateCredits(0);
-          setPaywallOpen(true);
-        }
-        setErrorMsg(data.error || "Transformation failed. Please try again.");
-        setIsTransforming(false);
-        return;
-      }
 
       if (data.mode === "demo") {
         await new Promise((r) => setTimeout(r, 900));
@@ -328,6 +250,7 @@ export function RoomFlipStudio() {
       const initialRevision: ChatRevision = {
         id: `rev-${Date.now()}`,
         version: 1,
+        watermarked: !(data.isPaid ?? hasPaidPack),
         promptLabel: isCustomMode
           ? trimmedConcept
           : trimmedConcept
@@ -360,15 +283,10 @@ export function RoomFlipStudio() {
         budgetTip: data.budgetTip,
         analyzedFromImage: Boolean(data.analyzedFromImage),
         palette: data.palette || selectedStyle.palette,
-        watermarked: !(typeof data.isPaid === "boolean" ? data.isPaid : hasPaidPack),
+        watermarked: initialRevision.watermarked,
       });
 
-      const serverPaid = typeof data.isPaid === "boolean" ? data.isPaid : hasPaidPack;
-      const nextCredits =
-        typeof data.remainingCredits === "number"
-          ? data.remainingCredits
-          : Math.max(0, credits - 1);
-      updateCredits(nextCredits, serverPaid);
+      if (typeof data.remainingCredits === "number") updateCredits(data.remainingCredits, data.isPaid);
 
       setTimeout(() => {
         resultSectionRef.current?.scrollIntoView({
@@ -376,22 +294,17 @@ export function RoomFlipStudio() {
           block: "start",
         });
       }, 120);
-    } catch {
-      setErrorMsg("Network error while transforming your room. Please retry.");
+    } catch (error) {
+      setErrorMsg(handleRequestError(error));
     } finally {
       setIsTransforming(false);
+      endRequest();
     }
   };
 
   const handleChatRefine = async (overridePrompt?: string) => {
     const promptText = (overridePrompt ?? refineInput).trim();
-    if (!promptText || !result || isRefining) return;
-
-    if (credits <= 0) {
-      setPaywallOpen(true);
-      return;
-    }
-
+    if (!promptText || !result || !beginRequest()) return;
     setIsRefining(true);
     setChatErrorMsg(null);
 
@@ -399,52 +312,17 @@ export function RoomFlipStudio() {
       const currentRev = revisions[activeRevisionIdx];
       const baseSourceUrl = currentRev?.afterImageUrl || result.afterImageUrl;
 
-      let sourceDataUrl = baseSourceUrl;
-      let sourceMime = "image/png";
-      if (!baseSourceUrl.startsWith("data:")) {
-        const converted = await urlToDataUrl(baseSourceUrl);
-        sourceDataUrl = converted.dataUrl;
-        sourceMime = converted.mimeType;
-      } else {
-        const mimeMatch = baseSourceUrl.match(/^data:(image\/\w+);base64,/);
-        if (mimeMatch) sourceMime = mimeMatch[1];
-      }
-
-      let originalBeforeDataUrl = beforeImage;
-      let originalBeforeMime = beforeMimeType;
-      if (!beforeImage.startsWith("data:")) {
-        const convertedOrig = await urlToDataUrl(beforeImage);
-        originalBeforeDataUrl = convertedOrig.dataUrl;
-        originalBeforeMime = convertedOrig.mimeType;
-      }
-
-      const res = await fetch("/api/transform", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imageBase64: sourceDataUrl,
-          mimeType: sourceMime,
-          originalBeforeBase64: originalBeforeDataUrl,
-          originalBeforeMimeType: originalBeforeMime,
-          styleId: result.styleId,
-          roomType: selectedRoomType,
-          isSample: false,
-          customPrompt: promptText,
-          isRefinement: true,
-        }),
+      const data = await postJson<TransformResponse>("/api/transform", {
+        imageBase64: await compressPhoto(baseSourceUrl),
+        mimeType: "image/jpeg",
+        originalBeforeBase64: isSamplePhoto ? await compressPhoto(beforeImage) : beforeImage,
+        originalBeforeMimeType: "image/jpeg",
+        styleId: result.styleId,
+        roomType: selectedRoomType,
+        isSample: false,
+        customPrompt: promptText,
+        isRefinement: true,
       });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        if (res.status === 402 || data.requiresPayment) {
-          updateCredits(0);
-          setPaywallOpen(true);
-        }
-        setChatErrorMsg(data.error || "Could not apply chat edit. Please try again.");
-        setIsRefining(false);
-        return;
-      }
 
       const nextAfterUrl = data.afterImageUrl || baseSourceUrl;
       const nextVersion = revisions.length + 1;
@@ -453,6 +331,7 @@ export function RoomFlipStudio() {
       const nextRev: ChatRevision = {
         id: `rev-${Date.now()}`,
         version: nextVersion,
+        watermarked: !(data.isPaid ?? hasPaidPack),
         promptLabel: promptText,
         afterImageUrl: nextAfterUrl,
         previewFilter:
@@ -477,6 +356,7 @@ export function RoomFlipStudio() {
               ...prev,
               mode: data.mode,
               styleLabel: nextRev.styleLabel,
+              watermarked: nextRev.watermarked,
               afterImageUrl: nextAfterUrl,
               previewFilter: nextRev.previewFilter,
               designerNote: data.designerNote,
@@ -488,20 +368,17 @@ export function RoomFlipStudio() {
           : prev
       );
       setRefineInput("");
-      const serverPaid = typeof data.isPaid === "boolean" ? data.isPaid : hasPaidPack;
-      const nextCredits =
-        typeof data.remainingCredits === "number"
-          ? data.remainingCredits
-          : Math.max(0, credits - 1);
-      updateCredits(nextCredits, serverPaid);
-    } catch {
-      setChatErrorMsg("Network error while refining your room. Please retry.");
+      if (typeof data.remainingCredits === "number") updateCredits(data.remainingCredits, data.isPaid);
+    } catch (error) {
+      setChatErrorMsg(handleRequestError(error));
     } finally {
       setIsRefining(false);
+      endRequest();
     }
   };
 
   const handleSelectRevision = (idx: number) => {
+    if (locked.current) return;
     const rev = revisions[idx];
     if (!rev) return;
     setActiveRevisionIdx(idx);
@@ -512,6 +389,7 @@ export function RoomFlipStudio() {
             ...prev,
             mode: rev.mode,
             styleLabel: rev.styleLabel,
+            watermarked: rev.watermarked,
             afterImageUrl: rev.afterImageUrl,
             previewFilter: rev.previewFilter,
             designerNote: rev.designerNote,
@@ -555,7 +433,7 @@ export function RoomFlipStudio() {
               <span className="text-sm font-extrabold tracking-tight text-white">
                 RoomFlip<span className="text-amber-400">AI</span>
               </span>
-              <span className="ml-1.5 rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+              <span translate="no" className="ml-1.5 rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
                 MVP
               </span>
             </div>
@@ -564,11 +442,12 @@ export function RoomFlipStudio() {
           <button
             type="button"
             translate="no"
+            disabled={busy}
             onClick={() => setPaywallOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1.5 text-xs font-semibold text-amber-300 transition hover:bg-amber-400/20"
           >
             <Coins className="h-3.5 w-3.5" />
-            <span>{`${credits} ${credits === 1 ? "Flip" : "Flips"} Left`}</span>
+            <span translate="no">{credits === null ? "View passes" : `${credits} ${credits === 1 ? "Flip" : "Flips"} Left`}</span>
           </button>
         </div>
       </header>
@@ -639,6 +518,7 @@ export function RoomFlipStudio() {
                   key="reset-sample"
                   type="button"
                   translate="no"
+                  disabled={busy}
                   onClick={handleUseSample}
                   className="text-xs text-zinc-400 underline hover:text-white"
                 >
@@ -659,7 +539,7 @@ export function RoomFlipStudio() {
               ref={fileInputRef}
               type="file"
               accept="image/*"
-              capture="environment"
+              disabled={busy}
               onChange={handleFileChange}
               className="hidden"
             />
@@ -682,6 +562,7 @@ export function RoomFlipStudio() {
               <div className="flex flex-col gap-2">
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={() => fileInputRef.current?.click()}
                   className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-amber-400/50 bg-amber-400/[0.06] px-4 py-3.5 text-sm font-semibold text-amber-200 transition hover:bg-amber-400/15"
                 >
@@ -811,11 +692,13 @@ export function RoomFlipStudio() {
                       : "bg-white/10 text-zinc-300 hover:bg-white/20"
                   }`}
                 >
-                  {isCustomMode ? "Custom Mode ON" : "Use Custom Only"}
+                  <span translate="no">{isCustomMode ? "Custom Mode ON" : "Use Custom Only"}</span>
                 </button>
               </div>
 
               <textarea
+                maxLength={500}
+                disabled={busy}
                 ref={customInputRef}
                 rows={2}
                 value={customConcept}
@@ -853,7 +736,7 @@ export function RoomFlipStudio() {
           </div>
 
           {errorMsg && (
-            <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
+            <div role="alert" translate="no" className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
               {errorMsg}
             </div>
           )}
@@ -862,24 +745,19 @@ export function RoomFlipStudio() {
           <button
             type="button"
             translate="no"
-            disabled={isTransforming}
+            disabled={busy}
             onClick={handleTransform}
             className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-300 via-amber-400 to-orange-400 py-4 text-sm sm:text-base font-extrabold text-zinc-950 shadow-xl shadow-amber-500/20 transition hover:brightness-105 active:scale-[0.99] disabled:opacity-70"
           >
             {isTransforming ? (
-              <span key="transforming" className="inline-flex items-center gap-2">
+              <span translate="no" key="transforming" className="inline-flex items-center gap-2">
                 <Loader2 className="h-5 w-5 animate-spin" />
                 <span>{PROGRESS_STEPS[progressIdx]}</span>
               </span>
-            ) : credits > 0 ? (
-              <span key="ready" className="inline-flex items-center gap-2">
+            ) : (
+              <span translate="no" key="ready" className="inline-flex items-center gap-2">
                 <Wand2 className="h-5 w-5" />
                 <span>{activeCtaLabel}</span>
-              </span>
-            ) : (
-              <span key="locked" className="inline-flex items-center gap-2">
-                <Lock className="h-4 w-4" />
-                <span>Unlock 20 HD Flips ($9.99)</span>
               </span>
             )}
           </button>
@@ -888,6 +766,7 @@ export function RoomFlipStudio() {
         {/* RESULT SECTION */}
         {result && (
           <section
+            translate="no"
             ref={resultSectionRef}
             className="rounded-3xl border border-amber-400/30 bg-zinc-900/80 p-4 sm:p-6 space-y-5 shadow-2xl"
           >
@@ -900,7 +779,7 @@ export function RoomFlipStudio() {
                   <CheckCircle2 className="h-4 w-4" />
                   <span>{`Makeover Ready • ${result.styleLabel}`}</span>
                 </div>
-                <p className="mt-0.5 text-xs text-zinc-300 leading-relaxed">
+                <p translate="no" className="mt-0.5 text-xs text-zinc-300 leading-relaxed">
                   {result.designerNote}
                 </p>
               </div>
@@ -965,7 +844,7 @@ export function RoomFlipStudio() {
 
               {/* Chat Thread History */}
               {revisions.length > 0 && (
-                <div className="max-h-40 space-y-2 overflow-y-auto pr-1">
+                <div translate="no" className="max-h-40 space-y-2 overflow-y-auto pr-1">
                   {revisions.map((rev, idx) => (
                     <div
                       key={rev.id}
@@ -1004,7 +883,7 @@ export function RoomFlipStudio() {
                     key={tweak}
                     type="button"
                     translate="no"
-                    disabled={isRefining}
+                    disabled={busy}
                     onClick={() => handleChatRefine(tweak)}
                     className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-amber-400/40 hover:bg-amber-400/10 hover:text-amber-200 disabled:opacity-50"
                   >
@@ -1014,7 +893,7 @@ export function RoomFlipStudio() {
               </div>
 
               {chatErrorMsg && (
-                <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                <div role="alert" translate="no" className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
                   {chatErrorMsg}
                 </div>
               )}
@@ -1029,25 +908,26 @@ export function RoomFlipStudio() {
               >
                 <input
                   type="text"
+                  maxLength={500}
                   value={refineInput}
-                  disabled={isRefining}
+                  disabled={busy}
                   onChange={(e) => setRefineInput(e.target.value)}
                   placeholder='예: "침구를 연베이지로 바꾸고 창문 옆에 스탠드 조명 추가해줘"'
-                  className="flex-1 rounded-xl border border-white/15 bg-black/60 px-3.5 py-2.5 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none disabled:opacity-60"
+                  className="min-w-0 flex-1 rounded-xl border border-white/15 bg-black/60 px-3.5 py-2.5 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none disabled:opacity-60"
                 />
                 <button
                   type="submit"
                   translate="no"
-                  disabled={isRefining || !refineInput.trim()}
+                  disabled={busy || !refineInput.trim()}
                   className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-4 text-xs font-bold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-50"
                 >
                   {isRefining ? (
-                    <span key="refining" className="inline-flex items-center gap-1.5">
+                    <span translate="no" key="refining" className="inline-flex items-center gap-1.5">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       <span>Editing...</span>
                     </span>
                   ) : (
-                    <span key="send" className="inline-flex items-center gap-1.5">
+                    <span translate="no" key="send" className="inline-flex items-center gap-1.5">
                       <Send className="h-3.5 w-3.5" />
                       <span>Apply</span>
                     </span>
@@ -1061,16 +941,17 @@ export function RoomFlipStudio() {
               <button
                 type="button"
                 translate="no"
+                disabled={busy}
                 onClick={handleDownload}
                 className="flex items-center justify-center gap-2 rounded-xl bg-white py-3 text-xs sm:text-sm font-bold text-zinc-950 transition hover:bg-zinc-200"
               >
                 {result.watermarked ? (
-                  <span key="wm" className="inline-flex items-center gap-2">
+                  <span translate="no" key="wm" className="inline-flex items-center gap-2">
                     <Lock className="h-4 w-4" />
                     <span>Remove Watermark &amp; Download HD</span>
                   </span>
                 ) : (
-                  <span key="hd" className="inline-flex items-center gap-2">
+                  <span translate="no" key="hd" className="inline-flex items-center gap-2">
                     <Download className="h-4 w-4" />
                     <span>Download HD Image</span>
                   </span>
@@ -1350,6 +1231,7 @@ export function RoomFlipStudio() {
           updateCredits(totalCredits, isPaid);
           if (result && isPaid) {
             setResult({ ...result, watermarked: false });
+            setRevisions(prev => prev.map(rev => ({ ...rev, watermarked: false })));
           }
         }}
       />

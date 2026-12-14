@@ -1,41 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getStyleById, type ItemImpact, type ShoppingItem } from "@/lib/styles";
-import { PASS_COOKIE_NAME, checkAndConsumeQuota } from "@/lib/guard";
+import { checkAndConsumeQuota, refundQuota, type Quota } from "@/lib/guard";
+import { errorResponse, image, InputError, preset, promptText, readJson, room } from "@/lib/validation";
 
 export const maxDuration = 60;
-
-interface TransformRequestBody {
-  imageBase64?: string;
-  mimeType?: string;
-  originalBeforeBase64?: string;
-  originalBeforeMimeType?: string;
-  styleId?: string;
-  roomType?: string;
-  isSample?: boolean;
-  customPrompt?: string;
-  isRefinement?: boolean;
-}
 
 interface ExtractedShoppingPlan {
   estimatedBudget: string;
   budgetTip: string;
   shoppingItems: ShoppingItem[];
   analyzedFromImage: boolean;
-  visionModel?: string;
 }
 
 async function callGeminiImageModel(params: {
   apiKey: string;
   model: string;
+  signal: AbortSignal;
   mimeType: string;
   cleanBase64: string;
   prompt: string;
 }) {
   return fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": params.apiKey },
+      signal: params.signal,
       body: JSON.stringify({
         contents: [
           {
@@ -66,6 +56,7 @@ async function extractShoppingPlanFromImages(params: {
   afterMimeType: string;
   roomType: string;
   conceptHint: string;
+  start: number;
 }): Promise<ExtractedShoppingPlan | null> {
   const configuredVision = process.env.GEMINI_VISION_MODEL?.trim();
   const visionModels = Array.from(
@@ -118,12 +109,14 @@ Strict rules:
 - ${langInstruction}`;
 
   for (const visionModel of visionModels) {
+    if (maxDuration * 1000 - (Date.now() - params.start) < 15_000) break;
     try {
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(visionModel)}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(visionModel)}:generateContent`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "x-goog-api-key": params.apiKey },
+          signal: AbortSignal.timeout(12000),
           body: JSON.stringify({
             contents: [
               {
@@ -222,10 +215,9 @@ Strict rules:
         ),
         shoppingItems: items,
         analyzedFromImage: true,
-        visionModel,
       };
-    } catch (err) {
-      console.error(`Vision shopping parse error (${visionModel}):`, err);
+    } catch {
+      console.error(`Vision shopping unavailable (${visionModel})`);
     }
   }
 
@@ -233,13 +225,23 @@ Strict rules:
 }
 
 export async function POST(req: NextRequest) {
+  const start = Date.now();
+  const deadline = AbortSignal.timeout(54_000);
+  let quota: Quota | undefined;
+  let completed = false;
   try {
-    const body = (await req.json()) as TransformRequestBody;
+    const body = await readJson(req);
+    if ((body.isSample !== undefined && typeof body.isSample !== "boolean") ||
+        (body.isRefinement !== undefined && typeof body.isRefinement !== "boolean")) throw new InputError();
     const isCustom = body.styleId === "custom";
-    const style = getStyleById(isCustom ? "japandi" : body.styleId || "japandi");
-    const roomType = body.roomType || "studio";
-    const customPrompt = body.customPrompt?.trim() || "";
-    const isRefinement = Boolean(body.isRefinement);
+    const style = getStyleById(isCustom || body.styleId === undefined ? "japandi" : preset(body.styleId));
+    const roomType = room(body.roomType);
+    const customPrompt = promptText(body.customPrompt);
+    const isRefinement = body.isRefinement === true;
+    const photo = image(body.imageBase64, body.mimeType);
+    const before = body.originalBeforeBase64 !== undefined || body.originalBeforeMimeType !== undefined
+      ? image(body.originalBeforeBase64, body.originalBeforeMimeType) : undefined;
+    if (photo.size + (before?.size ?? 0) > 4 * 1024 * 1024) throw new InputError("Photos too large.", 413);
     const apiKey = process.env.GEMINI_API_KEY?.trim();
 
     if ((isCustom || isRefinement) && !customPrompt) {
@@ -258,10 +260,8 @@ export async function POST(req: NextRequest) {
         afterImageUrl: body.isSample ? style.demoImage : null,
         previewFilter: style.previewFilter,
         designerNote: apiKey
-          ? "Upload a real photo of your room (or enter a custom concept) to run Live Gemini AI + full visual product audit!"
-          : customPrompt
-            ? `Demo Mode active (no GEMINI_API_KEY set). Requested concept: "${customPrompt}".`
-            : `Demo Mode active (no GEMINI_API_KEY set). Showing ${style.name} style preview & curated DIY blueprint.`,
+          ? "Upload a photo or enter a custom concept for a personalized makeover."
+          : "Preview mode. Live makeovers are currently unavailable.",
         shoppingItems: style.shoppingItems,
         estimatedBudget: style.estimatedBudget,
         budgetTip:
@@ -271,25 +271,8 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    if (!body.imageBase64) {
-      return NextResponse.json(
-        { error: "Please upload a room photo first." },
-        { status: 400 }
-      );
-    }
-
-    // Enforce server-side IP rate limit / Paid Pass cookie / Daily global cost circuit breaker
-    const quota = checkAndConsumeQuota(req);
-    if (!quota.allowed) {
-      return NextResponse.json(
-        {
-          error: quota.reason,
-          requiresPayment: quota.statusCode === 402,
-          remainingCredits: 0,
-        },
-        { status: quota.statusCode || 402 }
-      );
-    }
+    quota = await checkAndConsumeQuota(req);
+    if (!quota.allowed) return errorResponse(quota.reason, quota.statusCode);
 
     const primaryModel =
       process.env.GEMINI_IMAGE_MODEL?.trim() || "gemini-3.1-flash-image-preview";
@@ -297,9 +280,7 @@ export async function POST(req: NextRequest) {
       new Set([primaryModel, "gemini-2.5-flash-image"])
     );
 
-    const cleanBase64 = body.imageBase64.replace(/^data:image\/\w+;base64,/, "");
-    const mimeType = body.mimeType || "image/jpeg";
-
+    const { data: cleanBase64, mimeType } = photo;
     let fullPrompt = "";
     if (isRefinement) {
       fullPrompt = `You are an expert photorealistic interior designer editing an already redesigned room photo. Apply the user's specific modification request carefully while keeping the exact room geometry, walls, window placement, camera angle, and all unmentioned parts of the room consistent and photorealistic. User request: "${customPrompt}". Return the updated photorealistic room image plus a concise 1-2 sentence designer note explaining the change (reply in the same language as the user's request).`;
@@ -312,60 +293,22 @@ export async function POST(req: NextRequest) {
       fullPrompt = `${style.prompt}${extraNote} Room type: ${roomType}. Return a single photorealistic redesigned image preserving exact room walls, floor perspective, window, and camera angle, plus a concise 2-sentence interior designer summary of the biggest upgrades made.`;
     }
 
-    let lastStatus = 500;
-    let lastErrorText = "";
-    let successData: Record<string, unknown> | null = null;
-    let usedModel = primaryModel;
-
+    let successData: Record<string, unknown> | undefined;
+    // Share the 38s budget across retries and leave room for a quota refund.
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(38000)]);
     for (const model of candidateModels) {
       const res = await callGeminiImageModel({
-        apiKey,
-        model,
-        mimeType,
-        cleanBase64,
-        prompt: fullPrompt,
+        apiKey, model, mimeType, cleanBase64, prompt: fullPrompt, signal,
       });
-
       if (res.ok) {
-        successData = (await res.json()) as Record<string, unknown>;
-        usedModel = model;
+        successData = await res.json();
         break;
       }
-
-      lastStatus = res.status;
-      lastErrorText = await res.text();
-      console.error(`Gemini API error (${model}):`, res.status, lastErrorText);
-
-      if (res.status !== 404 && res.status !== 503) {
-        break;
-      }
+      console.error("Image generation failed", model, res.status);
+      if (res.status === 429) return errorResponse("We're busy. Please try again later.", 429);
+      if (res.status !== 404 && res.status !== 503) break;
     }
-
-    if (!successData) {
-      if (lastStatus === 429) {
-        return NextResponse.json(
-          {
-            error:
-              "Gemini Image API quota/billing error (429). In Google AI Studio, enable Pay-as-you-go billing on your project to unlock native image editing (~$0.03/image).",
-          },
-          { status: 429 }
-        );
-      }
-      if (lastStatus === 400 || lastStatus === 403) {
-        return NextResponse.json(
-          {
-            error: `Gemini API key rejected (${lastStatus}). Please verify GEMINI_API_KEY in .env.local.`,
-          },
-          { status: lastStatus }
-        );
-      }
-      return NextResponse.json(
-        {
-          error: `AI transformation failed (${lastStatus}). Please retry or check GEMINI_IMAGE_MODEL in .env.local.`,
-        },
-        { status: 502 }
-      );
-    }
+    if (!successData) return errorResponse("Could not create your makeover. Please try again.", 502);
 
     const candidates =
       (successData.candidates as Array<{
@@ -391,36 +334,25 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    if (!outputImageBase64) {
-      return NextResponse.json(
-        {
-          error: `Model (${usedModel}) replied with text only and no image. Try describing visual decor changes more clearly.`,
-        },
-        { status: 502 }
-      );
+    if (!outputImageBase64) return errorResponse("No image returned. Try a different instruction.", 502);
+    try {
+      image(outputImageBase64, outputMimeType, 3_300_000);
+    } catch {
+      return errorResponse("No usable image was returned. Please try another photo or instruction.", 502);
     }
 
-    // Always compare ORIGINAL BEFORE room against the NEW AFTER room so even v2/v3 chat edits
-    // list the complete set of products needed to recreate the final After photo!
-    const auditBeforeBase64 = body.originalBeforeBase64
-      ? body.originalBeforeBase64.replace(/^data:image\/\w+;base64,/, "")
-      : cleanBase64;
-    const auditBeforeMimeType = body.originalBeforeMimeType || mimeType;
-
     const visionShopping = await extractShoppingPlanFromImages({
-      apiKey,
-      beforeBase64: auditBeforeBase64,
-      beforeMimeType: auditBeforeMimeType,
+      apiKey, start,
+      beforeBase64: before?.data ?? cleanBase64,
+      beforeMimeType: before?.mimeType ?? mimeType,
       afterBase64: outputImageBase64,
       afterMimeType: outputMimeType,
       roomType,
       conceptHint: customPrompt || style.name,
     });
 
-    const response = NextResponse.json({
+    const response = {
       mode: "live",
-      model: usedModel,
-      visionModel: visionShopping?.visionModel,
       styleId: isCustom ? "custom" : style.id,
       afterImageUrl: `data:${outputMimeType};base64,${outputImageBase64}`,
       designerNote:
@@ -437,24 +369,17 @@ export async function POST(req: NextRequest) {
       palette: style.palette,
       isPaid: quota.isPaid,
       remainingCredits: quota.remainingCredits,
-    });
-
-    if (quota.updatedPassToken) {
-      response.cookies.set(PASS_COOKIE_NAME, quota.updatedPassToken, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: "lax",
-        path: "/",
-        maxAge: 60 * 60 * 24 * 180,
-      });
-    }
-
-    return response;
-  } catch (err) {
-    console.error("Transform route error:", err);
-    return NextResponse.json(
-      { error: "Unexpected error while transforming your room." },
-      { status: 500 }
-    );
+    };
+    const json = JSON.stringify(response);
+    if (Buffer.byteLength(json) >= 4_450_000) return errorResponse("Result too large. Please try again.", 502);
+    const result = new NextResponse(json, { headers: { "Content-Type": "application/json" } });
+    completed = true;
+    return result;
+  } catch (error) {
+    if (error instanceof InputError) return errorResponse(error.message, error.status);
+    console.error("Transform request failed", error instanceof Error ? error.name : "unknown");
+    return errorResponse("Your makeover could not be completed. Please try again.", 503);
+  } finally {
+    if (quota?.allowed && !completed) await refundQuota(req, quota);
   }
 }

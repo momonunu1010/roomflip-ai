@@ -3,12 +3,16 @@
 import React, { useState } from "react";
 import { Check, KeyRound, Loader2, Sparkles, X, Zap } from "lucide-react";
 
+import { errorMessage, postJson, type Redemption } from "@/lib/client";
+
 interface PaywallModalProps {
   open: boolean;
   onClose: () => void;
   onCreditsUnlocked: (totalCredits: number, isPaid: boolean) => void;
 }
 
+const localDemo = process.env.NODE_ENV !== "production";
+const unavailable = "Checkout is unavailable. Enter your license key below or try again later.";
 const STARTER_CHECKOUT_URL = process.env.NEXT_PUBLIC_CHECKOUT_URL?.trim();
 const CREATOR_CHECKOUT_URL =
   process.env.NEXT_PUBLIC_CREATOR_CHECKOUT_URL?.trim() || STARTER_CHECKOUT_URL;
@@ -30,6 +34,10 @@ export function PaywallModal({
       window.open(url, "_blank", "noopener,noreferrer");
       return;
     }
+    if (!localDemo) {
+      setRedeemError(unavailable);
+      return;
+    }
     onCreditsUnlocked(fallbackDemoCredits, true);
     onClose();
   };
@@ -43,18 +51,7 @@ export function PaywallModal({
     setRedeemSuccess(null);
 
     try {
-      const res = await fetch("/api/redeem", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ licenseKey: licenseKey.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setRedeemError(data.error || "Invalid license key.");
-        setRedeeming(false);
-        return;
-      }
-
+      const data = await postJson<Redemption>("/api/redeem", { licenseKey: licenseKey.trim() });
       setRedeemSuccess(`Unlocked! You now have ${data.totalCredits} HD Flips.`);
       setLicenseKey("");
       onCreditsUnlocked(data.totalCredits, true);
@@ -62,8 +59,8 @@ export function PaywallModal({
         setRedeemSuccess(null);
         onClose();
       }, 900);
-    } catch {
-      setRedeemError("Network error while verifying key. Please try again.");
+    } catch (error) {
+      setRedeemError(errorMessage(error));
     } finally {
       setRedeeming(false);
     }
@@ -83,7 +80,7 @@ export function PaywallModal({
 
         <div className="mb-3 inline-flex items-center gap-1.5 rounded-full bg-amber-400/15 px-3 py-1 text-xs font-semibold text-amber-300 border border-amber-400/25">
           <Sparkles className="h-3.5 w-3.5" />
-          No subscription. Pay once, keep forever.
+          No subscription. Pass valid for 180 days.
         </div>
 
         <h2 className="text-xl font-bold tracking-tight text-white">
@@ -136,10 +133,10 @@ export function PaywallModal({
               className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 py-3 text-sm font-bold text-zinc-950 shadow-lg shadow-amber-400/20 transition hover:bg-amber-300 active:scale-[0.99]"
             >
               <Zap className="h-4 w-4 fill-current" />
-              <span>
+              <span translate="no">
                 {STARTER_CHECKOUT_URL
                   ? "Get 20 HD Flips — $9.99"
-                  : "Unlock 20 Local Demo Credits"}
+                  : localDemo ? "Unlock 20 Local Demo Credits" : "Checkout unavailable"}
               </span>
             </button>
           </div>
@@ -166,10 +163,10 @@ export function PaywallModal({
               onClick={() => handleCheckout(CREATOR_CHECKOUT_URL, 60)}
               className="mt-3 w-full rounded-xl border border-white/15 bg-white/5 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/10"
             >
-              <span>
+              <span translate="no">
                 {CREATOR_CHECKOUT_URL
                   ? "Get 60 HD Flips — $19.99"
-                  : "Unlock 60 Local Demo Credits"}
+                  : localDemo ? "Unlock 60 Local Demo Credits" : "Checkout unavailable"}
               </span>
             </button>
           </div>
@@ -186,6 +183,8 @@ export function PaywallModal({
             <div className="flex items-center gap-2">
               <input
                 type="text"
+                minLength={6}
+                maxLength={128}
                 value={licenseKey}
                 onChange={(e) => setLicenseKey(e.target.value)}
                 placeholder="XXXX-XXXX-XXXX-XXXX or VIP code"
@@ -205,18 +204,18 @@ export function PaywallModal({
               </button>
             </div>
             {redeemError && (
-              <p className="text-[11px] text-red-300">{redeemError}</p>
+              <p translate="no" role="status" className="text-[11px] text-red-300">{redeemError}</p>
             )}
             {redeemSuccess && (
-              <p className="text-[11px] text-emerald-300">{redeemSuccess}</p>
+              <p translate="no" role="status" className="text-[11px] text-emerald-300">{redeemSuccess}</p>
             )}
           </form>
         </div>
 
-        <p className="mt-3 text-center text-[11px] text-zinc-500">
+        <p translate="no" className="mt-3 text-center text-[11px] text-zinc-500">
           {STARTER_CHECKOUT_URL
             ? "Instant checkout via Lemon Squeezy / Polar. Paste your receipt key above to unlock."
-            : "Local Test Mode: Try VIP code FOUNDER20 above or connect NEXT_PUBLIC_CHECKOUT_URL before going live."}
+            : localDemo ? "Local preview. Demo credits apply only to this session." : unavailable}
         </p>
       </div>
     </div>

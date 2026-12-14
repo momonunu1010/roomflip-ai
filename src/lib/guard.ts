@@ -1,164 +1,159 @@
 import crypto from "node:crypto";
+import { isIP } from "node:net";
 import { NextRequest } from "next/server";
+import {
+  consumePassCredit, decrementCounter, getCounter, getPassCredits,
+  incrementCounter, refundPassCredit,
+} from "./store";
 
-// In-memory rate limit & circuit breaker (per serverless instance)
-// Protects against accidental API bill spikes during viral traffic or bot abuse.
-interface IpUsage {
-  count: number;
-  resetAt: number;
-}
-
-const ipStore = new Map<string, IpUsage>();
-let globalDailyCount = 0;
-let globalResetAt = Date.now() + 24 * 60 * 60 * 1000;
-
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-
+const DAY = 86_400;
+export const PASS_TTL = 180 * DAY;
 export const PASS_COOKIE_NAME = "roomflip_pass_v1";
 
 export interface PassPayload {
-  credits: number;
+  jti: string;
   plan: "starter" | "creator" | "vip";
   issuedAt: number;
-  keyHint?: string;
 }
 
-function getSigningSecret(): string {
-  return (
-    process.env.SESSION_SECRET?.trim() ||
-    process.env.GEMINI_API_KEY?.trim() ||
-    "roomflip-dev-fallback-secret"
-  );
+export function positiveInt(value: string | undefined, fallback: number) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+function getSigningSecret() {
+  const secret = process.env.SESSION_SECRET?.trim();
+  if (process.env.NODE_ENV !== "production") return secret || "roomflip-local-dev-only";
+  if (!secret || secret.length < 32 || secret === "change-me-to-a-long-random-string") {
+    throw new Error("Invalid session configuration");
+  }
+  return secret;
+}
+
+function signature(data: string) {
+  return crypto.createHmac("sha256", getSigningSecret()).update(data).digest("base64url");
 }
 
 export function signPass(payload: PassPayload): string {
-  const data = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = crypto
-    .createHmac("sha256", getSigningSecret())
-    .update(data)
-    .digest("base64url");
-  return `${data}.${sig}`;
+  const data = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${data}.${signature(data)}`;
 }
 
-export function verifyPass(token?: string | null): PassPayload | null {
+export function verifyPass(token?: string): PassPayload | null {
+  getSigningSecret(); // Fail before contacting a payment provider, even without a cookie.
   if (!token) return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [data, sig] = parts;
-  const expected = crypto
-    .createHmac("sha256", getSigningSecret())
-    .update(data)
-    .digest("base64url");
-
+  const [data, sig, extra] = token.split(".");
+  if (!data || !sig || extra !== undefined) return null;
+  const expected = Buffer.from(signature(data));
+  const actual = Buffer.from(sig);
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
   try {
-    const sigBuf = Buffer.from(sig);
-    const expBuf = Buffer.from(expected);
-    if (sigBuf.length !== expBuf.length) return null;
-    if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-    const parsed = JSON.parse(
-      Buffer.from(data, "base64url").toString("utf8")
-    ) as PassPayload;
-    if (typeof parsed.credits !== "number" || parsed.credits < 0) return null;
-    return parsed;
+    const { jti, plan, issuedAt } = JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+    const age = Date.now() - issuedAt;
+    if (typeof jti !== "string" || !/^[a-f0-9]{32,128}$/i.test(jti) ||
+        !["starter", "creator", "vip"].includes(plan) ||
+        !Number.isInteger(issuedAt) || age < 0 || age >= PASS_TTL * 1000) return null;
+    return { jti, plan, issuedAt };
   } catch {
     return null;
   }
 }
 
-export function getClientIp(req: NextRequest): string {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) return forwarded.split(",")[0].trim();
-  const realIp = req.headers.get("x-real-ip");
-  if (realIp) return realIp.trim();
-  return "127.0.0.1";
+export function getClientIp(req: NextRequest) {
+  for (const name of ["x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"]) {
+    const ip = req.headers.get(name)?.split(",")[0].trim();
+    if (!ip) continue;
+    if (isIP(ip) === 4) return ip;
+    if (isIP(ip) === 6 && !ip.includes("%")) {
+      const canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+      const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(canonical);
+      if (mapped) {
+        return mapped.slice(1).flatMap(word => {
+          const n = parseInt(word, 16);
+          return [n >> 8, n & 255];
+        }).join(".");
+      }
+      const [left, right] = canonical.split("::").map(part => part ? part.split(":") : []);
+      const words = right ? [...left, ...Array(8 - left.length - right.length).fill("0"), ...right] : left;
+      return words.slice(0, 4).join(":") + "::/64";
+    }
+  }
+  if (process.env.NODE_ENV !== "production") return "127.0.0.1";
+  throw new Error("Missing client address");
 }
 
-export function checkAndConsumeQuota(req: NextRequest): {
-  allowed: boolean;
-  isPaid: boolean;
-  remainingCredits: number;
-  updatedPassToken?: string;
-  reason?: string;
-  statusCode?: number;
-} {
-  const now = Date.now();
+const unlimited = () => process.env.NODE_ENV !== "production" && process.env.DEV_UNLIMITED === "true";
+const freeLimit = () => positiveInt(process.env.FREE_DAILY_LIMIT, 2);
+const today = () => new Date().toISOString().slice(0, 10);
+const passFor = (req: NextRequest) => verifyPass(req.cookies.get(PASS_COOKIE_NAME)?.value);
 
-  // Reset global 24h circuit breaker if needed
-  if (now > globalResetAt) {
-    globalDailyCount = 0;
-    globalResetAt = now + ONE_DAY_MS;
-  }
-
-  // Global daily safety cap (prevents runaway API costs even under viral spike/bots)
-  const maxDailyGlobal = Number(process.env.MAX_DAILY_GLOBAL_FLIPS || "250");
-  if (maxDailyGlobal > 0 && globalDailyCount >= maxDailyGlobal) {
-    return {
-      allowed: false,
-      isPaid: false,
-      remainingCredits: 0,
-      statusCode: 503,
-      reason:
-        "High demand right now! Daily AI capacity reached — please try again in a few hours.",
-    };
-  }
-
-  // 1. Check signed Paid Pass cookie first
-  const passCookie = req.cookies.get(PASS_COOKIE_NAME)?.value;
-  const pass = verifyPass(passCookie);
-  if (pass && pass.credits > 0) {
-    const nextCredits = pass.credits - 1;
-    globalDailyCount += 1;
-    const updatedPassToken = signPass({
-      ...pass,
-      credits: nextCredits,
-    });
-    return {
-      allowed: true,
-      isPaid: true,
-      remainingCredits: nextCredits,
-      updatedPassToken,
-    };
-  }
-
-  // 2. Local founder unlimited dev bypass (set DEV_UNLIMITED=true in .env.local)
-  if (process.env.DEV_UNLIMITED === "true") {
-    globalDailyCount += 1;
-    return {
-      allowed: true,
-      isPaid: false,
-      remainingCredits: 99,
-    };
-  }
-
-  // 3. Free tier per-IP 24h rate limit (default: 2 free flips/day)
-  const freeDailyLimit = Number(process.env.FREE_DAILY_LIMIT || "2");
-  const ip = getClientIp(req);
-  const existing = ipStore.get(ip);
-
-  let record: IpUsage;
-  if (!existing || now > existing.resetAt) {
-    record = { count: 0, resetAt: now + ONE_DAY_MS };
-  } else {
-    record = existing;
-  }
-
-  if (record.count >= freeDailyLimit) {
-    return {
-      allowed: false,
-      isPaid: false,
-      remainingCredits: 0,
-      statusCode: 402,
-      reason: `You've used your ${freeDailyLimit} free AI room flips for today. Unlock 20 HD flips for $9.99 (one-time) to keep flipping!`,
-    };
-  }
-
-  record.count += 1;
-  ipStore.set(ip, record);
-  globalDailyCount += 1;
-
+export async function getQuotaStatus(req: NextRequest) {
+  const pass = passFor(req);
+  const freeDailyLimit = freeLimit();
+  const [credits, used] = await Promise.all([
+    pass ? getPassCredits(pass.jti) : 0,
+    getCounter(`free:${today()}:${getClientIp(req)}`),
+  ]);
   return {
-    allowed: true,
-    isPaid: false,
-    remainingCredits: Math.max(0, freeDailyLimit - record.count),
+    hasPass: credits > 0, credits, plan: pass?.plan ?? null,
+    freeRemaining: unlimited() ? 99 : Math.max(0, freeDailyLimit - used), freeDailyLimit,
   };
+}
+
+export type Quota =
+  | { allowed: false; reason: string; statusCode: 402 | 429 | 503 }
+  | { allowed: true; isPaid: boolean; remainingCredits: number; globalKey: string; counterKey?: string; jti?: string };
+
+export async function checkAndConsumeQuota(
+  req: NextRequest, feature: "transform" | "video-tour" | "voice" = "transform",
+): Promise<Quota> {
+  const pass = passFor(req);
+  const ip = getClientIp(req);
+  const day = today();
+  const globalKey = `flips:${day}`;
+  const cap = positiveInt(process.env.MAX_DAILY_GLOBAL_FLIPS, 250);
+  if (await incrementCounter(globalKey, 2 * DAY, cap) < 0) {
+    return { allowed: false, statusCode: 503, reason: "Daily AI capacity reached. Please try again tomorrow." };
+  }
+
+  // Keep the exact reservation keys so refunds across UTC midnight hit the original day.
+  let reserved = false;
+  try {
+    if (pass && feature !== "voice") {
+      const remainingCredits = await consumePassCredit(pass.jti);
+      if (remainingCredits >= 0) {
+        reserved = true;
+        return { allowed: true, isPaid: true, remainingCredits, globalKey, jti: pass.jti };
+      }
+    }
+    if (unlimited()) {
+      reserved = true;
+      return { allowed: true, isPaid: false, remainingCredits: 99, globalKey };
+    }
+
+    // Tours and photos share a balance. Dictation has its own daily allowance.
+    const voice = feature === "voice";
+    const paidVoice = voice && !!pass && await getPassCredits(pass.jti) > 0;
+    const limit = voice ? 10 : freeLimit();
+    const counterKey = voice ? `voice:${day}:${paidVoice ? pass!.jti : ip}` : `free:${day}:${ip}`;
+    const used = await incrementCounter(counterKey, 2 * DAY, limit);
+    if (used < 0) {
+      return voice
+        ? { allowed: false, statusCode: 429, reason: "Daily voice limit reached. Type your instructions or try tomorrow." }
+        : { allowed: false, statusCode: 402, reason: "You've used today's free flips. Use a pass or try again tomorrow." };
+    }
+    reserved = true;
+    return { allowed: true, isPaid: paidVoice, remainingCredits: limit - used, globalKey, counterKey };
+  } finally {
+    if (!reserved) await decrementCounter(globalKey);
+  }
+}
+
+export async function refundQuota(_req: NextRequest, quota: Quota) {
+  if (!quota.allowed) return;
+  const refunds = [decrementCounter(quota.globalKey)];
+  if (quota.jti) refunds.push(refundPassCredit(quota.jti));
+  if (quota.counterKey) refunds.push(decrementCounter(quota.counterKey));
+  const results = await Promise.allSettled(refunds);
+  if (results.some(result => result.status === "rejected")) console.error("Quota refund failed");
 }

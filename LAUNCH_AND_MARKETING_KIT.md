@@ -26,10 +26,11 @@
    | `GEMINI_API_KEY` | 발급받은 `AIza...` 키 | 실제 이미지 변환 + 비전 쇼핑 분석 |
    | `GEMINI_IMAGE_MODEL` | `gemini-3.1-flash-image-preview` | 이미지 생성 모델 |
    | `GEMINI_VISION_MODEL` | `gemini-3-flash-preview` | 10~16개 실물 상품 추출 비전 모델 |
-   | `FREE_DAILY_LIMIT` | `2` | IP당 24시간 무료 체험 횟수 (비용 보호) |
-   | `MAX_DAILY_GLOBAL_FLIPS` | `250` | 하루 전체 최대 호출 제한 (일 최대 약 \$8 안전장치) |
+   | `FREE_DAILY_LIMIT` | `2` | IP당 무료 체험 횟수, 매일 UTC 자정에 초기화 (비용 보호) |
+   | `MAX_DAILY_GLOBAL_FLIPS` | `250` | 하루 전체 AI 작업 상한 (별도로 각 제공사 이용 한도 설정) |
    | `SESSION_SECRET` | 아무 32자 이상 랜덤 문자열 | 유료 패스 쿠키 위변조 방지 서명 키 |
-   | `VIP_PASS_CODES` | `FOUNDER20,FRIEND60` | 지인/인플루언서용 무료 테스트 코드 |
+   | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis 연결 정보 | 유료 출시 전 필수. 크레딧, 사용한 키, 한도 공유 |
+   | `VIP_PASS_CODES` | `CODE:credits:maxUses` 형식 | 12자 이상 무작위 코드만 사용. 이전 공개 코드는 폐기 |
    | `NEXT_PUBLIC_CHECKOUT_URL` | Lemon Squeezy / Polar \$9.99 링크 | Starter 20크레딧 결제 링크 |
    | `NEXT_PUBLIC_CREATOR_CHECKOUT_URL` | Lemon Squeezy / Polar \$19.99 링크 | Host/Creator 60크레딧 결제 링크 |
 
@@ -39,7 +40,7 @@
 
 ## 2. 한국에서 15분 만에 달러 결제 받기 (Lemon Squeezy 추천)
 
-우리 앱의 `/api/redeem`은 **별도 DB 없이 Lemon Squeezy 라이선스 키를 즉시 자동 검증**하도록 이미 완성되어 있습니다!
+Lemon Squeezy 사용 시 `LEMONSQUEEZY_STORE_ID`와 `LEMONSQUEEZY_PRODUCT_IDS`(쉼표로 구분한 상품 ID)를 설정하세요. Polar 사용 시 `POLAR_ORGANIZATION_ID`를 설정하세요. 두 경우 모두 위의 Redis 연결 정보와 서명 키가 필요합니다.
 
 1. [Lemon Squeezy](https://www.lemonsqueezy.com) 가입 및 스토어 신청
 2. 상품 2개 등록 (둘 다 **Generate License Keys** 옵션 켜기):
