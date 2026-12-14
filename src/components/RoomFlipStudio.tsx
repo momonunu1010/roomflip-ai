@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   Camera,
   Check,
@@ -1322,6 +1323,24 @@ export function RoomFlipStudio() {
             <span>View Credit Packs</span>
           </button>
         </section>
+
+        {/* LEGAL & SUPPORT FOOTER (Required for Payment Processor Approval) */}
+        <footer className="border-t border-white/10 pt-6 pb-4 text-center text-xs text-zinc-500 space-y-2">
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            <Link href="/terms" className="hover:text-zinc-300 transition">
+              Terms of Service
+            </Link>
+            <Link href="/privacy" className="hover:text-zinc-300 transition">
+              Privacy Policy
+            </Link>
+            <Link href="/refund" className="hover:text-zinc-300 transition">
+              Refund Policy
+            </Link>
+          </div>
+          <p className="text-[11px] text-zinc-600">
+            © {new Date().getFullYear()} RoomFlip AI. All rights reserved.
+          </p>
+        </footer>
       </main>
 
       <PaywallModal
